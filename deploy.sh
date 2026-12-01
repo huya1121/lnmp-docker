@@ -2,7 +2,7 @@
 set -eo pipefail
 
 # ======================== 版本和配置 ========================
-VERSION="2.12.2"
+VERSION="2.13.0"
 SCRIPT_URL="https://raw.githubusercontent.com/huya1121/lnmp-docker/main/deploy.sh"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${SCRIPT_DIR}/lnmp"
@@ -77,6 +77,29 @@ step() {
     echo -e "${BLUE}┌──────────────────────────────────────────────────────────────┐${NC}"
     echo -e "${BLUE}│${NC} ${BOLD}$1${NC}"
     echo -e "${BLUE}└──────────────────────────────────────────────────────────────┘${NC}"
+}
+
+# 幂等地往 crontab 追加一条任务。6 个 setup_* 共用，避免 mktemp/grep/append 样板重复漂移。
+#   $1 key       幂等键 (通常是脚本的绝对路径)，已存在同键任务则跳过
+#   $2 cron_line 完整 crontab 行 (含调度 + 命令)
+#   $3 added_msg 成功追加后的提示 (空=静默，如 GeoIP 更新)
+#   $4 exists_msg 已存在时的提示 (空=静默)
+#   $5 fail_hint 追加失败 warn 里给的手动命令 (默认用 cron_line)
+_install_cron() {
+    local key="$1" cron_line="$2" added_msg="$3" exists_msg="$4" fail_hint="${5:-$2}"
+    local temp_cron; temp_cron=$(mktemp)
+    crontab -l > "$temp_cron" 2>/dev/null || true   # 无 crontab 时忽略错误
+    if ! grep -qF "$key" "$temp_cron" 2>/dev/null; then
+        echo "$cron_line" >> "$temp_cron"
+        if crontab "$temp_cron" 2>/dev/null; then
+            [[ -n "$added_msg" ]] && log "$added_msg"
+        else
+            warn "无法添加 crontab 任务，请手动添加: $fail_hint"
+        fi
+    else
+        [[ -n "$exists_msg" ]] && log "$exists_msg"
+    fi
+    rm -f "$temp_cron"
 }
 
 # 进度条函数
@@ -526,17 +549,30 @@ show_help() {
     echo -e "${BOLD}备份和维护:${NC}"
     echo -e "  ${CYAN}--backup${NC}         立即执行备份"
     echo -e "  ${CYAN}--setup-cloud-backup${NC}  配置备份到云盘 (rclone，先传新再删旧)"
+    echo -e "  ${CYAN}--setup-monitor${NC}  配置监控告警 (每 5 分钟巡检，状态变化时 Telegram 推送)"
     echo -e "  ${CYAN}--info${NC}           显示当前配置信息"
     echo -e "  ${CYAN}--health${NC}         健康检查"
+    echo -e "  ${CYAN}--check-cron${NC}     检查定时任务是否都在 crontab 中"
     echo ""
     echo -e "${BOLD}高级操作:${NC}"
     echo -e "  ${CYAN}--add-subdomain${NC}  添加新子域名"
     echo -e "  ${CYAN}--del-subdomain${NC}  删除子域名 (可带名称，如 --del-subdomain api)"
     echo -e "  ${CYAN}--add-proxy${NC}      添加反向代理到宿主机服务"
+    echo -e "  ${CYAN}--disable-site [名称]${NC}  临时禁用站点 (配置保留，可恢复)"
+    echo -e "  ${CYAN}--enable-site [名称]${NC}   重新启用被禁用的站点"
     echo -e "  ${CYAN}--rebuild-nginx${NC}  重新构建 Nginx 镜像 (可切换类型)"
     echo -e "  ${CYAN}--rebuild-php${NC}    重新构建 PHP 镜像 (可选择版本)"
     echo -e "  ${CYAN}--rebuild-mysql${NC}  重建 MySQL/MariaDB (可选择版本)"
+    echo -e "  ${CYAN}--update-images${NC}  更新所有服务到最新基础镜像并重建 (不动数据)"
+    echo -e "  ${CYAN}--set-rate-limit${NC}  调整请求限流 (速率/突发/并发)"
+    echo -e "  ${CYAN}--redis-cli [info|flush|...]${NC}  Redis 运维 (交互终端/内存统计/清空/透传)"
     echo -e "  ${CYAN}--reset-mysql-password${NC}  重置 MySQL/MariaDB root 密码 (不影响数据)"
+    echo -e "  ${CYAN}--add-site-db [名称]${NC}  建站点库 + 独立用户 + 随机密码 (写入 .credentials)"
+    echo -e "  ${CYAN}--list-db${NC}        列出业务数据库及占用大小"
+    echo -e "  ${CYAN}--backup-db [名称]${NC}  备份单个业务库到 backups/"
+    echo -e "  ${CYAN}--restore-db [名称] [文件]${NC}  从 .sql/.sql.gz 恢复单个库"
+    echo -e "  ${CYAN}--export${NC}         导出整站迁移归档 (业务库+文件+证书+配置)"
+    echo -e "  ${CYAN}--import <归档>${NC}  在新机恢复迁移归档 (不覆盖 root 密码)"
     echo -e "  ${CYAN}--reconfig${NC}       从现有 .env 重新生成配置并重建 (应用时区/内存/续期/备份等修复，不动数据)"
     echo -e "  ${CYAN}--uninstall${NC}      卸载并清理所有数据"
     echo -e "  ${CYAN}--upgrade${NC}        升级脚本到最新版本"
@@ -750,8 +786,10 @@ check_dns() {
 }
 
 # ======================== 用户交互 ========================
-select_php_version() {
-    step "${ICON_GEAR} 选择 PHP 版本"
+# 共享的 PHP 版本选择菜单。参数: $1=默认版本 (空回车/无效时采用)。
+# 结果写入全局 PHP_VERSION。初装与 --rebuild-php 共用，避免两处菜单漂移。
+prompt_php_version() {
+    local default_ver="${1:-8.2}"
     echo ""
     echo -e "  ${CYAN}1)${NC} PHP 7.4  ${DIM}(旧版本，兼容性好)${NC}"
     echo -e "  ${CYAN}2)${NC} PHP 8.0"
@@ -761,27 +799,35 @@ select_php_version() {
     echo -e "  ${CYAN}6)${NC} PHP 8.4  ${DIM}(最新版本)${NC}"
     echo -e "  ${CYAN}7)${NC} 自定义版本"
     echo ""
-    printf "${GREEN}  请选择 [1-7] (默认 4): ${NC}"
+    printf "${GREEN}  请选择 [1-7] (默认 $default_ver): ${NC}"
+    local choice custom_ver
     IFS= read -r choice || choice=""
     case "$choice" in
         1) PHP_VERSION="7.4" ;;
         2) PHP_VERSION="8.0" ;;
         3) PHP_VERSION="8.1" ;;
-        4|"") PHP_VERSION="8.2" ;;
+        4) PHP_VERSION="8.2" ;;
         5) PHP_VERSION="8.3" ;;
         6) PHP_VERSION="8.4" ;;
         7)
             printf "${GREEN}  请输入自定义版本号 (如 8.2): ${NC}"
             IFS= read -r custom_ver || custom_ver=""
-            PHP_VERSION="${custom_ver:-8.2}"
+            PHP_VERSION="${custom_ver:-$default_ver}"
             ;;
-        *) PHP_VERSION="8.2" ;;
+        ""|*) PHP_VERSION="$default_ver" ;;
     esac
+}
+
+select_php_version() {
+    step "${ICON_GEAR} 选择 PHP 版本"
+    prompt_php_version "8.2"
     log "已选择 PHP $PHP_VERSION"
 }
 
-select_mariadb_version() {
-    step "${ICON_DATABASE} 选择 MariaDB 版本"
+# 共享的数据库版本选择菜单。参数: $1=默认版本 (空回车/无效时采用)。
+# 结果写入全局 MARIADB_VERSION。初装与 --rebuild-mysql 共用，避免两处菜单漂移。
+prompt_mariadb_version() {
+    local default_ver="${1:-10.11}"
     echo ""
     echo -e "  ${CYAN}1)${NC} MariaDB 10.6  ${DIM}(LTS 长期支持)${NC}"
     echo -e "  ${CYAN}2)${NC} MariaDB 10.11 ${GREEN}← 推荐 (LTS)${NC}"
@@ -791,11 +837,12 @@ select_mariadb_version() {
     echo -e "  ${CYAN}6)${NC} MySQL 8.0     ${DIM}(使用官方 MySQL)${NC}"
     echo -e "  ${CYAN}7)${NC} 自定义版本"
     echo ""
-    printf "${GREEN}  请选择 [1-7] (默认 2): ${NC}"
+    printf "${GREEN}  请选择 [1-7] (默认 $default_ver): ${NC}"
+    local choice custom_ver
     IFS= read -r choice || choice=""
     case "$choice" in
         1) MARIADB_VERSION="10.6" ;;
-        2|"") MARIADB_VERSION="10.11" ;;
+        2) MARIADB_VERSION="10.11" ;;
         3) MARIADB_VERSION="11.0" ;;
         4) MARIADB_VERSION="11.2" ;;
         5) MARIADB_VERSION="11.4" ;;
@@ -803,11 +850,16 @@ select_mariadb_version() {
         7)
             printf "${GREEN}  请输入版本号 (如 10.11 或 mysql:8.0): ${NC}"
             IFS= read -r custom_ver || custom_ver=""
-            MARIADB_VERSION="${custom_ver:-10.11}"
+            MARIADB_VERSION="${custom_ver:-$default_ver}"
             ;;
-        *) MARIADB_VERSION="10.11" ;;
+        ""|*) MARIADB_VERSION="$default_ver" ;;
     esac
-    
+}
+
+select_mariadb_version() {
+    step "${ICON_DATABASE} 选择 MariaDB 版本"
+    prompt_mariadb_version "10.11"
+
     if [[ "$MARIADB_VERSION" == mysql:* ]]; then
         log "已选择 MySQL ${MARIADB_VERSION#mysql:}"
     else
@@ -974,7 +1026,7 @@ collect_credentials() {
             # 字母数字加一组对两种解析器都安全的符号，含其它字符则要求重输。
             while true; do
                 printf "${GREEN}  请输入 MySQL root 密码 (允许 A-Z a-z 0-9 及 ._-+=@): ${NC}"
-                IFS= read -r MYSQL_ROOT_PASS || MYSQL_ROOT_PASS=""
+                IFS= read -rs MYSQL_ROOT_PASS || MYSQL_ROOT_PASS=""
                 echo ""
                 if [[ -z "$MYSQL_ROOT_PASS" ]]; then
                     MYSQL_ROOT_PASS=$(generate_strong_password)
@@ -1291,11 +1343,101 @@ setup_nginx_main_config() {
 }
 
 # Helper function for linuxserver nginx config
+# 输出 http{} 块内共享的主体 (log_format / 性能 / gzip / 缓冲 / 超时 / WAF maps /
+# fail2ban 名单 / 限流)。linuxserver 与 official/standard 两套配置除日志路径外完全一致，
+# 抽出此处单一真相，改 WAF/限流规则只需动一处。
+# 参数: $1=access_log 路径 (两套容器内路径不同)。依赖全局 CF_REALIP_BLOCK/F2B_NGINX_BANLIST/
+# SERVER_TIER/client_body_buffer (由调用方 local 声明，函数内可见)。
+_nginx_http_common_body() {
+    local access_log_path="$1"
+    cat << EOFHTTPBODY
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    # 第二列固定写 "-"，不记 \$remote_user: 它来自客户端 Authorization 头，可塞入空格或伪造的
+    # [时间戳]，让 fail2ban 的正则或时间解析失效，从而永远不被封禁
+    log_format main '\$remote_addr - - [\$time_local] "\$request" '
+                    '\$status \$body_bytes_sent "\$http_referer" '
+                    '"\$http_user_agent" "\$http_x_forwarded_for" '
+                    'rt=\$request_time uct="\$upstream_connect_time" '
+                    'uht="\$upstream_header_time" urt="\$upstream_response_time"';
+
+    # 已封禁 IP 的请求不写日志 (见下方 geo \$f2b_banned)：既减少日志量，
+    # 也避免被拦的请求又被 fail2ban 计数，导致封禁无限续期
+    access_log ${access_log_path} main buffer=16k flush=2m if=\$f2b_log;
+
+    # 性能优化
+    sendfile on;
+    tcp_nopush on;
+    tcp_nodelay on;
+    keepalive_timeout 65;
+    types_hash_max_size 2048;
+    server_tokens off;
+
+    # Gzip 压缩
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 6;
+    gzip_min_length 1000;
+    gzip_types text/plain text/css text/xml application/json application/javascript
+               application/rss+xml application/atom+xml image/svg+xml;
+
+    # 缓冲区优化 (基于服务器配置: ${SERVER_TIER})
+    client_body_buffer_size ${client_body_buffer};
+    client_header_buffer_size 1k;
+    client_max_body_size 100M;
+    large_client_header_buffers 4 8k;
+
+    # 超时设置
+    client_body_timeout 30;
+    client_header_timeout 30;
+    send_timeout 30;
+
+${CF_REALIP_BLOCK}
+    # fail2ban 封禁名单 (由 f2b_bridge.sh 每分钟同步)。按 \$remote_addr 匹配，
+    # 已经过上面的真实 IP 还原，所以站点走 Cloudflare 代理时也能拦住真实访客。
+    geo \$f2b_banned {
+        default 0;
+        include ${F2B_NGINX_BANLIST};
+    }
+    map \$f2b_banned \$f2b_log { 1 0; default 1; }
+
+    # 限流配置 (防止 DDoS)。速率可由 .env 的 RATE_LIMIT_RPS 调整 (默认 20)。
+    limit_req_zone \$binary_remote_addr zone=req_limit:10m rate=${RATE_LIMIT_RPS:-20}r/s;
+    limit_conn_zone \$binary_remote_addr zone=conn_limit:10m;
+
+    # WAF: 恶意 User-Agent 黑名单 (爬虫/采集 bot/扫描器)。命中 \$bad_bot=1，
+    # 在站点 server 的 waf-guard.conf 片段里 return 444 (直接断连)。
+    map \$http_user_agent \$bad_bot {
+        default 0;
+        # 不再把空 User-Agent 当爬虫: uptime 监控/webhook/运维 curl 常不带 UA，
+        # 命中会 444 并被 fail2ban 统计封 IP，误伤正常集成
+        "~*(SemrushBot|AhrefsBot|MJ12bot|DotBot|PetalBot|Bytespider|GPTBot|ClaudeBot|CCBot|DataForSeoBot|BLEXBot|serpstatbot|ZoominfoBot|YisouSpider)" 1;
+        # 中国采集/SEO/已停运搜索类爬虫 (不含百度/搜狗/360/神马 等正规搜索引擎，保留收录)
+        "~*(EasouSpider|JikeSpider|EtaoSpider|YoudaoBot|MauiBot|EasouBot|YYSpider|LinkpadBot|Ezooms)" 1;
+        # 只封扫描器。curl / wget / python-requests 等通用 HTTP 客户端不封:
+        # 监控、接口调用、运维脚本都在用，封了会误伤，且 fail2ban 会把来源 IP 一并封掉
+        "~*(masscan|nmap|nikto|sqlmap|zgrab)" 1;
+    }
+
+    # WAF: 敏感/扫描路径黑名单 (配置文件、版本控制、后台探测)。命中 \$bad_path=1。
+    # 用 \$uri (已解码+规范化) 而非 \$request_uri (原始未解码)，否则 /%2egit 这类
+    # 百分号编码可绕过字面正则。注意 \$uri 不含 query string，纯路径匹配正合适。
+    map \$uri \$bad_path {
+        default 0;
+        "~*(\.env|\.git|\.svn|\.hg|/wp-login\.php|/xmlrpc\.php|/vendor/|/\.aws|/phpunit|/\.ssh|/config\.php\.bak|/\.DS_Store)" 1;
+    }
+EOFHTTPBODY
+}
+
 _create_linuxserver_nginx_config() {
     local worker_connections=$1
     local client_body_buffer=$2
-    
-    cat > "$PROJECT_DIR/volumes/nginx/config/nginx/nginx.conf" << EOFNGINXMAIN
+
+    local conf_file="$PROJECT_DIR/volumes/nginx/config/nginx/nginx.conf"
+    # 头部 (linuxserver 专有: user/日志/pid 路径) + http{ 开头
+    cat > "$conf_file" << EOFNGINXHEAD
 # linuxserver/nginx configuration
 # GeoIP2 module for HTTP (pre-installed in linuxserver/nginx)
 load_module /usr/lib/nginx/modules/ngx_http_geoip2_module.so;
@@ -1316,87 +1458,16 @@ events {
 }
 
 http {
-    include /etc/nginx/mime.types;
-    default_type application/octet-stream;
-
-    # 第二列固定写 "-"，不记 \$remote_user: 它来自客户端 Authorization 头，可塞入空格或伪造的
-    # [时间戳]，让 fail2ban 的正则或时间解析失效，从而永远不被封禁
-    log_format main '\$remote_addr - - [\$time_local] "\$request" '
-                    '\$status \$body_bytes_sent "\$http_referer" '
-                    '"\$http_user_agent" "\$http_x_forwarded_for" '
-                    'rt=\$request_time uct="\$upstream_connect_time" '
-                    'uht="\$upstream_header_time" urt="\$upstream_response_time"';
-
-    # 已封禁 IP 的请求不写日志 (见下方 geo \$f2b_banned)：既减少日志量，
-    # 也避免被拦的请求又被 fail2ban 计数，导致封禁无限续期
-    access_log /config/log/nginx/access.log main buffer=16k flush=2m if=\$f2b_log;
-
-    # 性能优化
-    sendfile on;
-    tcp_nopush on;
-    tcp_nodelay on;
-    keepalive_timeout 65;
-    types_hash_max_size 2048;
-    server_tokens off;
-
-    # Gzip 压缩
-    gzip on;
-    gzip_vary on;
-    gzip_proxied any;
-    gzip_comp_level 6;
-    gzip_min_length 1000;
-    gzip_types text/plain text/css text/xml application/json application/javascript
-               application/rss+xml application/atom+xml image/svg+xml;
-
-    # 缓冲区优化 (基于服务器配置: ${SERVER_TIER})
-    client_body_buffer_size ${client_body_buffer};
-    client_header_buffer_size 1k;
-    client_max_body_size 100M;
-    large_client_header_buffers 4 8k;
-
-    # 超时设置
-    client_body_timeout 30;
-    client_header_timeout 30;
-    send_timeout 30;
-
-${CF_REALIP_BLOCK}
-    # fail2ban 封禁名单 (由 f2b_bridge.sh 每分钟同步)。按 \$remote_addr 匹配，
-    # 已经过上面的真实 IP 还原，所以站点走 Cloudflare 代理时也能拦住真实访客。
-    geo \$f2b_banned {
-        default 0;
-        include ${F2B_NGINX_BANLIST};
-    }
-    map \$f2b_banned \$f2b_log { 1 0; default 1; }
-
-    # 限流配置 (防止 DDoS)
-    limit_req_zone \$binary_remote_addr zone=req_limit:10m rate=20r/s;
-    limit_conn_zone \$binary_remote_addr zone=conn_limit:10m;
-
-    # WAF: 恶意 User-Agent 黑名单 (爬虫/采集 bot/扫描器)。命中 \$bad_bot=1，
-    # 在站点 server 的 waf-guard.conf 片段里 return 444 (直接断连)。
-    map \$http_user_agent \$bad_bot {
-        default 0;
-        "" 1;
-        "~*(SemrushBot|AhrefsBot|MJ12bot|DotBot|PetalBot|Bytespider|GPTBot|ClaudeBot|CCBot|DataForSeoBot|BLEXBot|serpstatbot|ZoominfoBot|YisouSpider)" 1;
-        # 中国采集/SEO/已停运搜索类爬虫 (不含百度/搜狗/360/神马 等正规搜索引擎，保留收录)
-        "~*(EasouSpider|JikeSpider|EtaoSpider|YoudaoBot|MauiBot|EasouBot|YYSpider|LinkpadBot|Ezooms)" 1;
-        # 只封扫描器。curl / wget / python-requests 等通用 HTTP 客户端不封:
-        # 监控、接口调用、运维脚本都在用，封了会误伤，且 fail2ban 会把来源 IP 一并封掉
-        "~*(masscan|nmap|nikto|sqlmap|zgrab)" 1;
-    }
-
-    # WAF: 敏感/扫描路径黑名单 (配置文件、版本控制、后台探测)。命中 \$bad_path=1。
-    # 用 \$uri (已解码+规范化) 而非 \$request_uri (原始未解码)，否则 /%2egit 这类
-    # 百分号编码可绕过字面正则。注意 \$uri 不含 query string，纯路径匹配正合适。
-    map \$uri \$bad_path {
-        default 0;
-        "~*(\.env|\.git|\.svn|\.hg|/wp-login\.php|/xmlrpc\.php|/vendor/|/\.aws|/phpunit|/\.ssh|/config\.php\.bak|/\.DS_Store)" 1;
-    }
+EOFNGINXHEAD
+    # 共享主体 (两套配置一致，仅 access_log 路径不同)
+    _nginx_http_common_body "/config/log/nginx/access.log" >> "$conf_file"
+    # 尾部 (linuxserver 专有: site-confs include) + http} 收尾
+    cat >> "$conf_file" << EOFNGINXTAIL
 
     # 包含虚拟主机配置 (linuxserver/nginx uses site-confs)
     include /config/nginx/site-confs/*.conf;
 }
-EOFNGINXMAIN
+EOFNGINXTAIL
 
     log "Nginx 主配置创建完成 (worker_connections=${worker_connections}, geoip2 enabled)"
 }
@@ -1414,7 +1485,9 @@ load_module /usr/lib/nginx/modules/ngx_http_geoip2_module.so;
 "
     fi
     
-    cat > "$PROJECT_DIR/volumes/nginx/nginx.conf" << EOFNGINXMAIN
+    local conf_file="$PROJECT_DIR/volumes/nginx/nginx.conf"
+    # 头部 (official 专有: user/日志/pid 路径) + http{ 开头
+    cat > "$conf_file" << EOFNGINXHEAD
 # Official Nginx configuration
 ${geoip_load}
 user nginx;
@@ -1430,87 +1503,16 @@ events {
 }
 
 http {
-    include /etc/nginx/mime.types;
-    default_type application/octet-stream;
-
-    # 第二列固定写 "-"，不记 \$remote_user: 它来自客户端 Authorization 头，可塞入空格或伪造的
-    # [时间戳]，让 fail2ban 的正则或时间解析失效，从而永远不被封禁
-    log_format main '\$remote_addr - - [\$time_local] "\$request" '
-                    '\$status \$body_bytes_sent "\$http_referer" '
-                    '"\$http_user_agent" "\$http_x_forwarded_for" '
-                    'rt=\$request_time uct="\$upstream_connect_time" '
-                    'uht="\$upstream_header_time" urt="\$upstream_response_time"';
-
-    # 已封禁 IP 的请求不写日志 (见下方 geo \$f2b_banned)：既减少日志量，
-    # 也避免被拦的请求又被 fail2ban 计数，导致封禁无限续期
-    access_log /var/log/nginx/access.log main buffer=16k flush=2m if=\$f2b_log;
-
-    # 性能优化
-    sendfile on;
-    tcp_nopush on;
-    tcp_nodelay on;
-    keepalive_timeout 65;
-    types_hash_max_size 2048;
-    server_tokens off;
-
-    # Gzip 压缩
-    gzip on;
-    gzip_vary on;
-    gzip_proxied any;
-    gzip_comp_level 6;
-    gzip_min_length 1000;
-    gzip_types text/plain text/css text/xml application/json application/javascript
-               application/rss+xml application/atom+xml image/svg+xml;
-
-    # 缓冲区优化 (基于服务器配置: ${SERVER_TIER})
-    client_body_buffer_size ${client_body_buffer};
-    client_header_buffer_size 1k;
-    client_max_body_size 100M;
-    large_client_header_buffers 4 8k;
-
-    # 超时设置
-    client_body_timeout 30;
-    client_header_timeout 30;
-    send_timeout 30;
-
-${CF_REALIP_BLOCK}
-    # fail2ban 封禁名单 (由 f2b_bridge.sh 每分钟同步)。按 \$remote_addr 匹配，
-    # 已经过上面的真实 IP 还原，所以站点走 Cloudflare 代理时也能拦住真实访客。
-    geo \$f2b_banned {
-        default 0;
-        include ${F2B_NGINX_BANLIST};
-    }
-    map \$f2b_banned \$f2b_log { 1 0; default 1; }
-
-    # 限流配置 (防止 DDoS)
-    limit_req_zone \$binary_remote_addr zone=req_limit:10m rate=20r/s;
-    limit_conn_zone \$binary_remote_addr zone=conn_limit:10m;
-
-    # WAF: 恶意 User-Agent 黑名单 (爬虫/采集 bot/扫描器)。命中 \$bad_bot=1，
-    # 在站点 server 的 waf-guard.conf 片段里 return 444 (直接断连)。
-    map \$http_user_agent \$bad_bot {
-        default 0;
-        "" 1;
-        "~*(SemrushBot|AhrefsBot|MJ12bot|DotBot|PetalBot|Bytespider|GPTBot|ClaudeBot|CCBot|DataForSeoBot|BLEXBot|serpstatbot|ZoominfoBot|YisouSpider)" 1;
-        # 中国采集/SEO/已停运搜索类爬虫 (不含百度/搜狗/360/神马 等正规搜索引擎，保留收录)
-        "~*(EasouSpider|JikeSpider|EtaoSpider|YoudaoBot|MauiBot|EasouBot|YYSpider|LinkpadBot|Ezooms)" 1;
-        # 只封扫描器。curl / wget / python-requests 等通用 HTTP 客户端不封:
-        # 监控、接口调用、运维脚本都在用，封了会误伤，且 fail2ban 会把来源 IP 一并封掉
-        "~*(masscan|nmap|nikto|sqlmap|zgrab)" 1;
-    }
-
-    # WAF: 敏感/扫描路径黑名单 (配置文件、版本控制、后台探测)。命中 \$bad_path=1。
-    # 用 \$uri (已解码+规范化) 而非 \$request_uri (原始未解码)，否则 /%2egit 这类
-    # 百分号编码可绕过字面正则。注意 \$uri 不含 query string，纯路径匹配正合适。
-    map \$uri \$bad_path {
-        default 0;
-        "~*(\.env|\.git|\.svn|\.hg|/wp-login\.php|/xmlrpc\.php|/vendor/|/\.aws|/phpunit|/\.ssh|/config\.php\.bak|/\.DS_Store)" 1;
-    }
+EOFNGINXHEAD
+    # 共享主体 (两套配置一致，仅 access_log 路径不同)
+    _nginx_http_common_body "/var/log/nginx/access.log" >> "$conf_file"
+    # 尾部 (official/standard 专有: conf.d include) + http} 收尾
+    cat >> "$conf_file" << EOFNGINXTAIL
 
     # 包含虚拟主机配置
     include /etc/nginx/conf.d/*.conf;
 }
-EOFNGINXMAIN
+EOFNGINXTAIL
 }
 
 # ======================== WAF (Web 应用防护) ========================
@@ -1531,25 +1533,28 @@ setup_waf_guard() {
     fi
     mkdir -p "$(dirname "$waf_file")"
 
-    cat > "$waf_file" << 'EOFWAF'
+    # burst/并发上限可由 .env 调整 (RATE_LIMIT_BURST 默认 50, RATE_LIMIT_CONN 默认 30)。
+    # 速率 rate= 本身在主 nginx.conf 的 limit_req_zone (RATE_LIMIT_RPS)。
+    # 非引号 heredoc: ${...} 由 shell 展开, nginx 变量用 \$ 保留字面。
+    cat > "$waf_file" << EOFWAF
 # WAF 守卫片段 (由 deploy.sh 生成) —— 被各站点 server 块 include。
-# $bad_bot / $bad_path 的 map 定义在主 nginx.conf 的 http{} 中。
+# \$bad_bot / \$bad_path 的 map 定义在主 nginx.conf 的 http{} 中。
 
 # 0) fail2ban 已封禁的 IP -> 444。网站走 Cloudflare 时 iptables 拦不到真实访客，靠这一层兜住
-if ($f2b_banned) { return 444; }
+if (\$f2b_banned) { return 444; }
 
 # 1) 恶意 UA / 扫描路径 -> 444 (不返回任何响应，直接断开连接，省带宽)
-if ($bad_bot)  { return 444; }
-if ($bad_path) { return 444; }
+if (\$bad_bot)  { return 444; }
+if (\$bad_path) { return 444; }
 
-# 2) 请求限流: 平均 20r/s (zone 定义在 http{})，允许突发 50 个请求不延迟。
+# 2) 请求限流: 速率见主配置 (zone 定义在 http{})，允许突发 ${RATE_LIMIT_BURST:-50} 个请求不延迟。
 #    这个阈值能容忍正常访客并行加载 CSS/JS/图片，但挡住持续刷接口的 CC 攻击。
 #    超出返回 429 (由 fail2ban 捕获累计封禁)。
-limit_req  zone=req_limit burst=50 nodelay;
+limit_req  zone=req_limit burst=${RATE_LIMIT_BURST:-50} nodelay;
 limit_req_status 429;
 
 # 3) 单 IP 并发连接上限 (正常浏览器一般 <10，机器人并发抓取会超)
-limit_conn conn_limit 30;
+limit_conn conn_limit ${RATE_LIMIT_CONN:-30};
 limit_conn_status 429;
 EOFWAF
 
@@ -1935,7 +1940,10 @@ ${nginx_service}
     networks:
       - default
     healthcheck:
-      test: ["CMD-SHELL", "php-fpm-healthcheck || kill -0 1"]
+      # 只用 php-fpm-healthcheck (ping fpm 的 /ping)。不再回退 kill -0 1:
+      # PID 1 (fpm master) 几乎总存在，fpm 假死但不收请求时也会判健康，等于没检查。
+      # 启动期由 start_period 覆盖，期内不健康不计入失败。
+      test: ["CMD-SHELL", "php-fpm-healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -1983,7 +1991,9 @@ ${nginx_service}
     networks:
       - default
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # redis 启动带 --requirepass，probe 必须认证，否则服务器回 NOAUTH，
+      # 部分 redis-cli 版本返回非零退出码 -> 容器永远 unhealthy -> php 永不启动
+      test: ["CMD-SHELL", "redis-cli -a \${REDIS_PASSWORD} --no-auth-warning ping | grep -q PONG"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -2033,6 +2043,9 @@ INSTALL_PHPMYADMIN=$INSTALL_PHPMYADMIN
 CERT_TYPE=$CERT_TYPE
 DNS_PROVIDER=$DNS_PROVIDER
 SUBDOMAINS_LIST="${SUBDOMAINS[*]}"
+RATE_LIMIT_RPS=${RATE_LIMIT_RPS:-20}
+RATE_LIMIT_BURST=${RATE_LIMIT_BURST:-50}
+RATE_LIMIT_CONN=${RATE_LIMIT_CONN:-30}
 EOFENV
     # 安全优化: 设置 .env 文件权限为仅 root 可读
     chmod 600 "$PROJECT_DIR/.env"
@@ -2170,6 +2183,9 @@ server {
     ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256;
     ssl_prefer_server_ciphers off;
     add_header Alt-Svc 'h3=":443"; ma=86400' always;
+    add_header Strict-Transport-Security "max-age=63072000" always;
+    add_header X-Frame-Options SAMEORIGIN;
+    add_header X-Content-Type-Options nosniff;
 
 ${waf_include}
 
@@ -2431,7 +2447,50 @@ obtain_ssl_certificate() {
 
 setup_cert_renewal() {
     step "${ICON_CLOCK} 配置证书自动续期"
-    
+
+    # 阿里云/DNSPod 的通配符证书是用 certbot --manual DNS 验证申请的，
+    # certbot renew 无法非交互重跑 manual 验证 (必须人工加 TXT 记录)，
+    # 自动续期技术上不可能。这种情况不装"注定每晚失败"的续期任务，
+    # 改装"到期前提醒"任务，并在安装时明确告知用户需手动续期。
+    local manual_dns=0
+    if [[ "$CERT_TYPE" == "wildcard" && ( "$DNS_PROVIDER" == "aliyun" || "$DNS_PROVIDER" == "dnspod" ) ]]; then
+        manual_dns=1
+    fi
+
+    if [[ "$manual_dns" -eq 1 ]]; then
+        # 提醒型脚本: 检查证书剩余天数，到期前 30 天起每天在日志里告警
+        cat > "$PROJECT_DIR/renew-cert.sh" << EOFRENEWMANUAL
+#!/bin/bash
+set -e
+cd "\$(dirname "\$0")"
+LOG_FILE="./cert-renewal.log"
+CERT_FILE="./certbot/conf/live/${DOMAIN}/fullchain.pem"
+
+echo "[\$(date)] 检查证书到期 (manual DNS, 需手动续期)..." >> "\$LOG_FILE"
+
+if [[ ! -f "\$CERT_FILE" ]]; then
+    echo "[\$(date)] 警告: 未找到证书文件 \$CERT_FILE" >> "\$LOG_FILE"
+    exit 1
+fi
+
+# 剩余天数 = (证书到期时间 - 现在) / 86400
+end_epoch=\$(date -d "\$(openssl x509 -enddate -noout -in "\$CERT_FILE" | cut -d= -f2)" +%s 2>/dev/null) || end_epoch=0
+now_epoch=\$(date +%s)
+days_left=\$(( (end_epoch - now_epoch) / 86400 ))
+
+echo "[\$(date)] 证书剩余 \${days_left} 天" >> "\$LOG_FILE"
+if [[ "\$days_left" -le 30 ]]; then
+    echo "[\$(date)] ====================================================" >> "\$LOG_FILE"
+    echo "[\$(date)] 【需要人工操作】通配符证书 (${DNS_PROVIDER} DNS) 剩余 \${days_left} 天，" >> "\$LOG_FILE"
+    echo "[\$(date)] 无法自动续期。请运行 ./deploy.sh --renew 并按提示添加 TXT 记录。" >> "\$LOG_FILE"
+    echo "[\$(date)] ====================================================" >> "\$LOG_FILE"
+fi
+EOFRENEWMANUAL
+        chmod +x "$PROJECT_DIR/renew-cert.sh"
+        warn "通配符证书使用 ${DNS_PROVIDER} 的手动 DNS 验证，无法自动续期"
+        info "已配置到期提醒 (剩余 ≤30 天时写入 cert-renewal.log)"
+        info "到期前请运行: ./deploy.sh --renew 并按提示添加 TXT 记录"
+    else
     cat > "$PROJECT_DIR/renew-cert.sh" << 'EOFRENEW'
 #!/bin/bash
 set -e
@@ -2459,27 +2518,13 @@ else
 fi
 EOFRENEW
     chmod +x "$PROJECT_DIR/renew-cert.sh"
+    fi
     
     # 添加到 crontab (每天凌晨 3 点)
-    local cron_job="0 3 * * * $PROJECT_DIR/renew-cert.sh >> $PROJECT_DIR/cert-renewal.log 2>&1"
-    local temp_cron=$(mktemp)
-    
-    # 获取现有 crontab，忽略错误
-    crontab -l > "$temp_cron" 2>/dev/null || true
-    
-    # 检查任务是否已存在
-    if ! grep -q "$PROJECT_DIR/renew-cert.sh" "$temp_cron" 2>/dev/null; then
-        echo "$cron_job" >> "$temp_cron"
-        if crontab "$temp_cron" 2>/dev/null; then
-            log "证书自动续期已配置 (每天凌晨 3 点检查)"
-        else
-            warn "无法添加证书续期 crontab 任务，请手动添加: $cron_job"
-        fi
-    else
-        log "证书续期任务已存在于 crontab 中"
-    fi
-
-    rm -f "$temp_cron"
+    _install_cron "$PROJECT_DIR/renew-cert.sh" \
+        "0 3 * * * $PROJECT_DIR/renew-cert.sh >> $PROJECT_DIR/cert-renewal.log 2>&1" \
+        "证书自动续期已配置 (每天凌晨 3 点检查)" \
+        "证书续期任务已存在于 crontab 中"
 }
 
 # ======================== 日志大小控制 ========================
@@ -2514,17 +2559,345 @@ fi
 EOFROTATE
     chmod +x "$script"
 
-    local cron_job="*/5 * * * * $script >/dev/null 2>&1"
-    local temp_cron; temp_cron=$(mktemp)
-    crontab -l > "$temp_cron" 2>/dev/null || true
-    if ! grep -q "$script" "$temp_cron" 2>/dev/null; then
-        echo "$cron_job" >> "$temp_cron"
-        crontab "$temp_cron" 2>/dev/null && log "日志大小控制已配置 (每 5 分钟检查，单个日志上限 10M)" \
-            || warn "无法添加日志控制 crontab，请手动添加: $cron_job"
-    else
-        log "日志大小控制任务已存在于 crontab 中"
+    _install_cron "$script" "*/5 * * * * $script >/dev/null 2>&1" \
+        "日志大小控制已配置 (每 5 分钟检查，单个日志上限 10M)" \
+        "日志大小控制任务已存在于 crontab 中"
+}
+
+# ======================== 监控告警 ========================
+# 生成 monitor.sh (每 5 分钟巡检) 并装 cron。巡检容器/证书/磁盘/内存/fail2ban，
+# 仅在状态变化时经 Telegram 告警 (故障推一次、恢复推一次)，避免刷屏。
+# 复用备份已有的 TG 配置 (.rclone-backup.env 的 TG_BOT_TOKEN/TG_CHAT_ID/TG_API_BASE)。
+setup_monitor() {
+    local script="$PROJECT_DIR/monitor.sh"
+
+    cat > "$script" << 'EOFMONITOR'
+#!/bin/bash
+# 由 deploy.sh 生成: LNMP 巡检告警。每 5 分钟由 cron 执行，仅在状态变化时推 Telegram。
+# 状态型项 (容器/证书/磁盘/内存): 好↔坏双向通知; 事件型项 (fail2ban): 封禁暴增时推一次。
+# 配置与 token 读自 .rclone-backup.env (与备份共用); 上一轮状态存 .monitor-state (600)。
+set -u
+cd "$(dirname "$0")" || exit 0
+PROJECT_DIR="$(pwd)"
+
+# 读基础配置 (DOMAIN / PROJECT_NAME / NGINX_TYPE)
+[[ -f "$PROJECT_DIR/.env" ]] && source "$PROJECT_DIR/.env" 2>/dev/null || true
+# 读 TG 与阈值配置 (与备份共用一份文件)
+[[ -f "$PROJECT_DIR/.rclone-backup.env" ]] && source "$PROJECT_DIR/.rclone-backup.env" 2>/dev/null || true
+
+STATE_FILE="$PROJECT_DIR/.monitor-state"
+HOST=$(hostname 2>/dev/null || echo server)
+
+# 阈值 (留空用默认)
+CERT_DAYS="${MONITOR_CERT_DAYS:-14}"
+DISK_PCT="${MONITOR_DISK_PCT:-85}"
+MEM_PCT="${MONITOR_MEM_PCT:-90}"
+F2B_SPIKE="${MONITOR_F2B_SPIKE:-50}"
+
+# 自愈 (检测到异常自动修复): 容器宕机自动重启、证书快到期自动续期。
+# MONITOR_AUTOHEAL 缺省/空=开，设 0 关闭; 每项连续失败达 AUTOHEAL_MAX 次后停手只告警 (防崩溃循环无限重启)。
+AUTOHEAL="${MONITOR_AUTOHEAL:-1}"
+AUTOHEAL_MAX="${MONITOR_AUTOHEAL_MAX:-3}"
+
+# ---- Telegram 推送 (与 backup_task.sh 的 tg_notify 同实现) ----
+# 只把含 token 的 API URL 经 curl -K - 从 stdin 传入，不让 token 进宿主机进程列表 (ps)。
+tg_notify() {
+    [[ -n "${TG_BOT_TOKEN:-}" && -n "${TG_CHAT_ID:-}" ]] || return 0
+    command -v curl >/dev/null 2>&1 || return 0
+    local tg_text; tg_text=$(printf '%b' "$1")
+    local tg_base="${TG_API_BASE:-https://api.telegram.org}"
+    printf 'url = "%s/bot%s/sendMessage"\n' "$tg_base" "$TG_BOT_TOKEN" \
+        | curl -s --max-time 25 -K - \
+            --data-urlencode "chat_id=${TG_CHAT_ID}" \
+            --data-urlencode "text=${tg_text}" >/dev/null 2>&1 || true
+}
+
+# ---- 状态文件读写 ----
+# 读上一轮某 key 的值 (无则空)
+prev_state() { grep -m1 "^$1=" "$STATE_FILE" 2>/dev/null | cut -d= -f2-; }
+# 累积本轮状态，最后原子写回
+NEW_STATE=""
+set_state() { NEW_STATE="${NEW_STATE}$1=$2"$'\n'; }
+
+# 测试模式: 强制推一条消息验证通道，不写状态
+if [[ "${1:-}" == "--test" ]]; then
+    tg_notify "🔔 LNMP 监控测试 [${HOST}]\n$(date '+%F %H:%M')\n监控已启用，Telegram 通道正常。"
+    echo "已发送测试消息 (若未收到，检查 TG_BOT_TOKEN/TG_CHAT_ID/TG_API_BASE)"
+    exit 0
+fi
+
+ALERTS=""   # 本轮要推送的变化 (每条一行)
+add_alert() { ALERTS="${ALERTS}$1\n"; }
+
+# 判断单个容器是否 up (Running 且非 unhealthy/starting)，返回 up/down/starting
+svc_state() {
+    local c id inf run hp
+    c="$1"; id=$(docker compose ps -q "$c" 2>/dev/null)
+    [[ -n "$id" ]] || { echo down; return; }
+    inf=$(docker inspect -f '{{.State.Running}}/{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" 2>/dev/null)
+    run="${inf%%/*}"; hp="${inf##*/}"
+    if [[ "$run" == "true" && "$hp" != "unhealthy" && "$hp" != "starting" ]]; then echo up
+    elif [[ "$run" == "true" && "$hp" == "starting" ]]; then echo starting
+    else echo down; fi
+}
+
+# ---- 1. 容器状态 (含自愈: 宕机自动 up -d 重启) ----
+for svc in nginx php mysql redis; do
+    cur=$(svc_state "$svc")
+    prev=$(prev_state "svc_$svc")
+    heal_n=$(prev_state "heal_$svc"); heal_n="${heal_n:-0}"
+
+    # starting 不参与翻转/自愈判定: 沿用上一轮已知状态
+    if [[ "$cur" == "starting" ]]; then
+        [[ -n "$prev" ]] && set_state "svc_$svc" "$prev" || set_state "svc_$svc" "up"
+        set_state "heal_$svc" "$heal_n"
+        continue
     fi
-    rm -f "$temp_cron"
+
+    if [[ "$cur" == "down" ]]; then
+        # 自愈: 开关开 且 未达重试上限 → 尝试重启
+        if [[ "$AUTOHEAL" != "0" && "$heal_n" -lt "$AUTOHEAL_MAX" ]]; then
+            add_alert "🔧 容器 ${svc} 异常，正在自动重启 (第 $((heal_n+1))/${AUTOHEAL_MAX} 次)..."
+            docker compose up -d "$svc" >/dev/null 2>&1 || true
+            sleep 5
+            cur=$(svc_state "$svc")
+            if [[ "$cur" == "up" || "$cur" == "starting" ]]; then
+                add_alert "✅ 容器 ${svc} 已自愈"
+                set_state "svc_$svc" "up"; set_state "heal_$svc" 0
+                continue
+            fi
+            # 仍 down: 计数 +1，达上限时告警需人工
+            heal_n=$((heal_n+1)); set_state "heal_$svc" "$heal_n"
+            set_state "svc_$svc" down
+            if [[ "$heal_n" -ge "$AUTOHEAL_MAX" ]]; then
+                add_alert "🚨 容器 ${svc} 自愈失败 ${heal_n} 次，已停手，需人工处理"
+            fi
+            continue
+        fi
+        # 自愈关 或 已达上限: 退回纯告警 (仅状态翻转时推一次)
+        set_state "svc_$svc" down
+        set_state "heal_$svc" "$heal_n"
+        [[ "$prev" == "up" ]] && add_alert "❌ 容器 ${svc} 已停止/不健康"
+    else
+        # up: 清零重试计数
+        set_state "svc_$svc" up; set_state "heal_$svc" 0
+        [[ "$prev" == "down" ]] && add_alert "✅ 容器 ${svc} 已恢复"
+    fi
+done
+
+# ---- 2. 证书到期 (含自愈: 快到期自动跑 renew-cert.sh) ----
+cert_days_left() {
+    local e; e=$(date -d "$(openssl x509 -enddate -noout -in "$1" 2>/dev/null | cut -d= -f2)" +%s 2>/dev/null || echo 0)
+    echo $(( (e - $(date +%s)) / 86400 ))
+}
+cert_file="$PROJECT_DIR/certbot/conf/live/${DOMAIN:-}/fullchain.pem"
+if [[ -n "${DOMAIN:-}" && -f "$cert_file" ]]; then
+    days_left=$(cert_days_left "$cert_file")
+    cur="ok"; [[ "$days_left" -le "$CERT_DAYS" ]] && cur="warn"
+    prev=$(prev_state cert)
+    heal_n=$(prev_state heal_cert); heal_n="${heal_n:-0}"
+    # 手动 DNS 通配符证书 (阿里云/DNSPod) 无法非交互续期，不自愈，只告警
+    manual_dns=0
+    [[ "${CERT_TYPE:-}" == "wildcard" && ( "${DNS_PROVIDER:-}" == "aliyun" || "${DNS_PROVIDER:-}" == "dnspod" ) ]] && manual_dns=1
+
+    if [[ "$cur" == "warn" && "$AUTOHEAL" != "0" && "$manual_dns" -eq 0 && "$heal_n" -lt "$AUTOHEAL_MAX" && -x "$PROJECT_DIR/renew-cert.sh" ]]; then
+        add_alert "🔧 SSL 证书剩余 ${days_left} 天，正在自动续期 (第 $((heal_n+1))/${AUTOHEAL_MAX} 次)..."
+        ( cd "$PROJECT_DIR" && ./renew-cert.sh ) >/dev/null 2>&1 || true
+        days_left=$(cert_days_left "$cert_file")
+        if [[ "$days_left" -gt "$CERT_DAYS" ]]; then
+            add_alert "✅ SSL 证书已自愈续期 (剩余 ${days_left} 天)"
+            set_state cert ok; set_state heal_cert 0
+        else
+            heal_n=$((heal_n+1)); set_state cert warn; set_state heal_cert "$heal_n"
+            [[ "$heal_n" -ge "$AUTOHEAL_MAX" ]] && add_alert "🚨 SSL 证书自愈续期失败 ${heal_n} 次，需人工处理 (剩余 ${days_left} 天)"
+        fi
+    else
+        set_state cert "$cur"; set_state heal_cert "$heal_n"
+        if [[ "$cur" == "warn" && "$prev" != "warn" ]]; then
+            if [[ "$manual_dns" -eq 1 ]]; then
+                add_alert "⚠️ SSL 证书剩余 ${days_left} 天 (手动 DNS 证书不自动续期，请跑 --renew)"
+            else
+                add_alert "⚠️ SSL 证书剩余 ${days_left} 天 (阈值 ${CERT_DAYS})"
+            fi
+        elif [[ "$cur" == "ok" && "$prev" == "warn" ]]; then
+            set_state heal_cert 0
+            add_alert "✅ SSL 证书已续期 (剩余 ${days_left} 天)"
+        fi
+    fi
+fi
+
+# ---- 3. 磁盘 ----
+disk=$(df -P "$PROJECT_DIR" 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5}')
+if [[ -n "$disk" ]]; then
+    cur="ok"; [[ "$disk" -ge "$DISK_PCT" ]] && cur="warn"
+    prev=$(prev_state disk)
+    set_state disk "$cur"
+    if [[ "$cur" == "warn" && "$prev" != "warn" ]]; then
+        add_alert "⚠️ 磁盘使用 ${disk}% (阈值 ${DISK_PCT}%)"
+    elif [[ "$cur" == "ok" && "$prev" == "warn" ]]; then
+        add_alert "✅ 磁盘已回落到 ${disk}%"
+    fi
+fi
+
+# ---- 4. 内存 (free 缺失则跳过) ----
+if command -v free >/dev/null 2>&1; then
+    mem=$(free | awk '/^Mem:/{printf "%d", $3*100/$2}')
+    if [[ -n "$mem" ]]; then
+        cur="ok"; [[ "$mem" -ge "$MEM_PCT" ]] && cur="warn"
+        prev=$(prev_state mem)
+        set_state mem "$cur"
+        if [[ "$cur" == "warn" && "$prev" != "warn" ]]; then
+            add_alert "⚠️ 内存使用 ${mem}% (阈值 ${MEM_PCT}%)"
+        elif [[ "$cur" == "ok" && "$prev" == "warn" ]]; then
+            add_alert "✅ 内存已回落到 ${mem}%"
+        fi
+    fi
+fi
+
+# ---- 5. fail2ban 封禁暴增 (事件型, 只在增量超阈值时推一次) ----
+if command -v fail2ban-client >/dev/null 2>&1; then
+    banned=$(fail2ban-client status lnmp-nginx 2>/dev/null | awk -F'[ \t]+' '/Currently banned:/{print $NF}')
+    if [[ "$banned" =~ ^[0-9]+$ ]]; then
+        prev=$(prev_state f2b_banned); prev="${prev:-0}"
+        set_state f2b_banned "$banned"
+        delta=$(( banned - prev ))
+        if [[ "$delta" -ge "$F2B_SPIKE" ]]; then
+            add_alert "🚨 fail2ban 封禁量暴增 +${delta} (当前 ${banned})，可能正遭扫描/攻击"
+        fi
+    fi
+fi
+
+# ---- 6. cron 健康自检 (状态型): 盘上存在的项目脚本应各有一条 crontab 任务 ----
+# 某次误操作/别的工具清掉 crontab 时，备份/续期/日志轮转会静默停摆，这里兜住。
+cron_now=$(crontab -l 2>/dev/null || true)
+missing=""
+for cs in backup_task.sh renew-cert.sh log_rotate.sh monitor.sh; do
+    [[ -f "$PROJECT_DIR/$cs" ]] || continue   # 没装的脚本不检查
+    grep -qF "$PROJECT_DIR/$cs" <<< "$cron_now" || missing="${missing}${cs} "
+done
+cur="ok"; [[ -n "$missing" ]] && cur="warn"
+prev=$(prev_state cron)
+set_state cron "$cur"
+if [[ "$cur" == "warn" && "$prev" != "warn" ]]; then
+    add_alert "⚠️ 定时任务缺失: ${missing}(备份/续期/轮转可能已停摆, 跑 --reconfig 或对应命令补回)"
+elif [[ "$cur" == "ok" && "$prev" == "warn" ]]; then
+    add_alert "✅ 定时任务已恢复完整"
+fi
+
+# ---- 原子写回状态 ----
+tmp=$(mktemp "$PROJECT_DIR/.monitor-state.XXXXXX" 2>/dev/null) || tmp="$STATE_FILE.tmp"
+printf '%s' "$NEW_STATE" > "$tmp" 2>/dev/null && { chmod 600 "$tmp" 2>/dev/null; mv -f "$tmp" "$STATE_FILE"; } || rm -f "$tmp"
+
+# ---- 有变化才推送 ----
+if [[ -n "$ALERTS" ]]; then
+    tg_notify "🖥 LNMP 监控 [${HOST}]\n$(date '+%F %H:%M')\n${ALERTS}"
+fi
+EOFMONITOR
+    chmod +x "$script"
+
+    _install_cron "$script" "*/5 * * * * $script >/dev/null 2>&1" \
+        "监控巡检已配置 (每 5 分钟检查，状态变化时 Telegram 告警)" \
+        "监控巡检任务已存在于 crontab 中"
+}
+
+# --setup-monitor: 配置监控告警。复用备份的 TG 配置，缺失则引导填写。
+cmd_setup_monitor() {
+    [[ $EUID -ne 0 ]] && error "请使用 root 或 sudo 运行"
+    show_banner
+    step "${ICON_CLOCK} 配置监控告警 (巡检 + Telegram)"
+    load_existing_env
+    [[ -f "$PROJECT_DIR/.env" ]] || error "未找到 $PROJECT_DIR/.env，请先完成初始安装"
+
+    local env_file="$PROJECT_DIR/.rclone-backup.env"
+    echo ""
+    echo -e "  ${DIM}每 5 分钟巡检容器 / 证书 / 磁盘 / 内存 / fail2ban，仅在状态变化时推 Telegram。${NC}"
+    echo -e "  ${DIM}复用备份用的 Telegram 配置 (${CYAN}${env_file}${NC}${DIM})。${NC}"
+    echo ""
+
+    # 读现有 TG 配置
+    local cur_token="" cur_chat="" cur_base=""
+    if [[ -f "$env_file" ]]; then
+        cur_token=$(grep -m1 '^TG_BOT_TOKEN=' "$env_file" 2>/dev/null | cut -d= -f2- | tr -d '"') || true
+        cur_chat=$(grep -m1 '^TG_CHAT_ID='   "$env_file" 2>/dev/null | cut -d= -f2- | tr -d '"') || true
+        cur_base=$(grep -m1 '^TG_API_BASE='  "$env_file" 2>/dev/null | cut -d= -f2- | tr -d '"') || true
+    fi
+
+    if [[ -n "$cur_token" && -n "$cur_chat" ]]; then
+        log "检测到已有 Telegram 配置，将直接复用"
+    else
+        echo -e "  ${BOLD}未检测到 Telegram 配置，请填写 (监控告警必需):${NC}"
+        echo -e "  ${DIM}找 @BotFather 建 bot 拿 token，@userinfobot 拿 chat id。${NC}"
+        printf "${GREEN}  TG_BOT_TOKEN: ${NC}"; IFS= read -r cur_token || cur_token=""
+        printf "${GREEN}  TG_CHAT_ID: ${NC}";  IFS= read -r cur_chat  || cur_chat=""
+        [[ -n "$cur_token" && -n "$cur_chat" ]] || error "token 与 chat id 都必须填写，否则告警无法送达"
+        echo -e "  ${DIM}国内服务器直连 api.telegram.org 常被墙，可填反代镜像站 (留空用官方):${NC}"
+        printf "${GREEN}  TG_API_BASE [官方]: ${NC}"; IFS= read -r cur_base || cur_base=""
+    fi
+
+    # 阈值 (回车用默认)
+    echo ""
+    echo -e "  ${BOLD}告警阈值 (回车用默认):${NC}"
+    local d_cert d_disk d_mem d_spike
+    printf "${GREEN}  证书剩余天数 ≤ N 告警 [14]: ${NC}";   IFS= read -r d_cert  || d_cert=""
+    printf "${GREEN}  磁盘使用率 ≥ N%% 告警 [85]: ${NC}";    IFS= read -r d_disk  || d_disk=""
+    printf "${GREEN}  内存使用率 ≥ N%% 告警 [90]: ${NC}";    IFS= read -r d_mem   || d_mem=""
+    printf "${GREEN}  fail2ban 封禁增量 ≥ N 告警 [50]: ${NC}"; IFS= read -r d_spike || d_spike=""
+    d_cert="${d_cert:-14}"; d_disk="${d_disk:-85}"; d_mem="${d_mem:-90}"; d_spike="${d_spike:-50}"
+
+    # 自愈开关 (默认开): 容器宕机自动重启、证书快到期自动续期
+    echo ""
+    echo -e "  ${BOLD}自动修复 (自愈):${NC} ${DIM}容器宕机自动重启、证书快到期自动续期，连续失败 ${BOLD}N${NC}${DIM} 次后停手只告警${NC}"
+    local d_heal d_healmax
+    printf "${GREEN}  启用自愈? [Y/n]: ${NC}"; IFS= read -r d_heal || d_heal=""
+    [[ "$d_heal" =~ ^[Nn]$ ]] && d_heal=0 || d_heal=1
+    printf "${GREEN}  自愈连续失败上限 N [3]: ${NC}"; IFS= read -r d_healmax || d_healmax=""
+    d_healmax="${d_healmax:-3}"
+
+    # 写回 .rclone-backup.env (幂等: 有则替换, 无则追加)
+    touch "$env_file"; chmod 600 "$env_file"
+    _upsert_env() {  # $1=key $2=value (file=$env_file)
+        local k="$1" v="$2"
+        if grep -q "^$k=" "$env_file" 2>/dev/null; then
+            # 用 | 作分隔符避免 value 含 / 冲突; value 不应含 | (token/数字/URL 均不含)
+            sed -i "s|^$k=.*|$k=\"$v\"|" "$env_file"
+        else
+            echo "$k=\"$v\"" >> "$env_file"
+        fi
+    }
+    _upsert_env TG_BOT_TOKEN "$cur_token"
+    _upsert_env TG_CHAT_ID   "$cur_chat"
+    _upsert_env TG_API_BASE  "$cur_base"
+    _upsert_env MONITOR_CERT_DAYS "$d_cert"
+    _upsert_env MONITOR_DISK_PCT  "$d_disk"
+    _upsert_env MONITOR_MEM_PCT   "$d_mem"
+    _upsert_env MONITOR_F2B_SPIKE "$d_spike"
+    _upsert_env MONITOR_AUTOHEAL     "$d_heal"
+    _upsert_env MONITOR_AUTOHEAL_MAX "$d_healmax"
+    log "监控配置已保存: $env_file"
+
+    # 生成 monitor.sh + 装 cron
+    setup_monitor
+
+    # 可选: 立即发测试消息
+    echo ""
+    printf "${GREEN}  现在发一条 Telegram 测试消息验证通道? [Y/n]: ${NC}"
+    local t; IFS= read -r t || t=""
+    if [[ ! "$t" =~ ^[Nn]$ ]]; then
+        bash "$PROJECT_DIR/monitor.sh" --test
+    fi
+
+    echo ""
+    echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "${GREEN}  ${ICON_OK} ${BOLD}监控告警已启用！${NC}"
+    echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "  ${DIM}每 5 分钟巡检，容器/证书/磁盘/内存状态变化或 fail2ban 封禁暴增时推 Telegram。${NC}"
+    if [[ "$d_heal" == "1" ]]; then
+        echo -e "  ${DIM}自愈已开: 容器宕机自动重启、证书快到期自动续期，连续失败 ${BOLD}${d_healmax}${NC}${DIM} 次后停手只告警。${NC}"
+    else
+        echo -e "  ${DIM}自愈已关 (仅告警)。设 ${CYAN}MONITOR_AUTOHEAL=1${NC}${DIM} 可开启。${NC}"
+    fi
+    echo -e "  ${DIM}阈值/开关/token 都在 ${CYAN}${env_file}${NC}${DIM} 里，可手动改; 删除 monitor.sh 的 cron 即关闭监控。${NC}"
+    echo ""
 }
 
 # ======================== 备份功能 ========================
@@ -2584,10 +2957,12 @@ else
     echo "[$(date)] 网站文件备份失败"
 fi
 
-# 保留最近 BACKUP_RETENTION_DAYS 天的备份 (默认 3 天)
+# 保留最近 BACKUP_RETENTION_DAYS 天的备份 (默认 3 天)。
+# 只清理每日自动备份 (db_<日期>.sql / www_<日期>.tar.gz)，不碰用户手动产物:
+# --export 的 lnmp-export_*.tar.gz、--backup-db 的 sitedb_*.sql 都保留 (否则 3 天后被静默删除)。
 RETENTION=${BACKUP_RETENTION_DAYS:-3}
-find "$BACKUP_DIR" -name "*.sql" -mtime +$RETENTION -delete 2>/dev/null || true
-find "$BACKUP_DIR" -name "*.tar.gz" -mtime +$RETENTION -delete 2>/dev/null || true
+find "$BACKUP_DIR" -maxdepth 1 -name "db_*.sql" -mtime +$RETENTION -delete 2>/dev/null || true
+find "$BACKUP_DIR" -maxdepth 1 -name "www_*.tar.gz" -mtime +$RETENTION -delete 2>/dev/null || true
 
 # ---- 推送到云盘 (rclone copy 走一次性 Docker 容器，可选) ----
 # 用 docker run --rm 起一个一次性 rclone 容器，复用用户已有的 rclone.conf 做 copy：
@@ -2715,25 +3090,10 @@ EOFBACKUP
     chmod +x "$BACKUP_SCRIPT"
     
     # 添加到 crontab (每天凌晨 2 点)
-    local cron_job="0 2 * * * $BACKUP_SCRIPT >> $PROJECT_DIR/backup.log 2>&1"
-    local temp_cron=$(mktemp)
-    
-    # 获取现有 crontab，忽略错误（可能没有现有的 crontab）
-    crontab -l > "$temp_cron" 2>/dev/null || true
-    
-    # 检查任务是否已存在
-    if ! grep -q "$BACKUP_SCRIPT" "$temp_cron" 2>/dev/null; then
-        echo "$cron_job" >> "$temp_cron"
-        if crontab "$temp_cron" 2>/dev/null; then
-            log "自动备份已配置 (每天凌晨 2 点)"
-        else
-            warn "无法添加 crontab 任务，请手动添加: $cron_job"
-        fi
-    else
-        log "备份任务已存在于 crontab 中"
-    fi
-    
-    rm -f "$temp_cron"
+    _install_cron "$BACKUP_SCRIPT" \
+        "0 2 * * * $BACKUP_SCRIPT >> $PROJECT_DIR/backup.log 2>&1" \
+        "自动备份已配置 (每天凌晨 2 点)" \
+        "备份任务已存在于 crontab 中"
 }
 
 do_backup_now() {
@@ -3206,15 +3566,8 @@ EOFGEOUPD
     fi
     command -v mmdblookup &>/dev/null || warn "未能安装 mmdblookup，面板国家列将显示「未知」"
 
-    # 每月 3 日凌晨 4 点更新一次，幂等
-    local cron_job="0 4 3 * * $updater >/dev/null 2>&1"
-    local temp_cron; temp_cron=$(mktemp)
-    crontab -l > "$temp_cron" 2>/dev/null || true
-    if ! grep -q "$updater" "$temp_cron" 2>/dev/null; then
-        echo "$cron_job" >> "$temp_cron"
-        crontab "$temp_cron" 2>/dev/null || warn "无法添加 GeoIP 更新 crontab，请手动添加: $cron_job"
-    fi
-    rm -f "$temp_cron"
+    # 每月 3 日凌晨 4 点更新一次，幂等 (静默: 无成功/已存在提示)
+    _install_cron "$updater" "0 4 3 * * $updater >/dev/null 2>&1" "" ""
 }
 
 # 生成宿主机 cron 桥接脚本 (队列隔离的核心)
@@ -3543,17 +3896,9 @@ EOFBRIDGE2
     chmod +x "$bridge"
 
     # 加入 crontab (每分钟)，幂等
-    local cron_job="* * * * * $bridge >/dev/null 2>&1"
-    local temp_cron; temp_cron=$(mktemp)
-    crontab -l > "$temp_cron" 2>/dev/null || true
-    if ! grep -q "$bridge" "$temp_cron" 2>/dev/null; then
-        echo "$cron_job" >> "$temp_cron"
-        crontab "$temp_cron" 2>/dev/null && log "f2b 桥接任务已加入 crontab (每分钟)" \
-            || warn "无法添加 f2b 桥接 crontab，请手动添加: $cron_job"
-    else
-        log "f2b 桥接任务已存在于 crontab"
-    fi
-    rm -f "$temp_cron"
+    _install_cron "$bridge" "* * * * * $bridge >/dev/null 2>&1" \
+        "f2b 桥接任务已加入 crontab (每分钟)" \
+        "f2b 桥接任务已存在于 crontab"
 
     # 立即跑一次，生成初始 banned.txt
     bash "$bridge" 2>/dev/null || true
@@ -4532,11 +4877,45 @@ cmd_f2b_ban() {
     if ! command -v fail2ban-client &>/dev/null; then
         error "fail2ban 未安装"
     fi
+
+    # fail2ban 的 banip 不检查 ignoreip，手动封禁必须自己拦白名单，
+    # 否则一不小心封掉 Cloudflare 节点 / Docker 网桥 / 自己的 SSH 来源 IP，
+    # 会把大量正常流量 (或自己的访问) DROP 掉
+    local jail_file="/etc/fail2ban/jail.d/lnmp.local"
+    if [[ -f "$jail_file" ]] && _ip_in_ignorelist "$ip" "$jail_file"; then
+        echo ""
+        warn "IP $ip 在 fail2ban 白名单 (ignoreip) 内"
+        echo -e "  ${DIM}封禁它可能切断 Cloudflare 节点 / Docker 网桥 / 内网 / 你自己的 SSH 访问${NC}"
+        printf "${YELLOW}  确认仍要封禁? [y/N]: ${NC}"
+        local confirm
+        IFS= read -r confirm || confirm=""
+        if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+            info "操作已取消"
+            return 0
+        fi
+    fi
+
     if fail2ban-client set lnmp-nginx banip "$ip" 2>/dev/null; then
         log "已封禁: $ip"
     else
         warn "封禁失败: $ip"
     fi
+}
+
+# 判断 IPv4 是否落在 jail.local 的 ignoreip (含 CIDR) 内。非 IPv4 一律视为不在白名单。
+_ip_in_ignorelist() {
+    local ip="$1" jail_file="$2" net bits mask n
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    local _i2i; _i2i() { local IFS=.; set -- $1; echo $(( (10#$1<<24) + (10#$2<<16) + (10#$3<<8) + 10#$4 )); }
+    n=$(_i2i "$ip")
+    for net in $(grep -m1 -E "^ignoreip\b" "$jail_file" 2>/dev/null | sed -E 's/^ignoreip[[:space:]]*=?//'); do
+        [[ "$net" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]] || continue
+        bits=32; [[ "$net" == */* ]] && bits="${net#*/}"
+        (( bits <= 32 )) || continue
+        mask=$(( bits == 0 ? 0 : (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF ))
+        (( (n & mask) == ($(_i2i "${net%/*}") & mask) )) && return 0
+    done
+    return 1
 }
 
 # 一键为已部署环境装齐 WAF + fail2ban + 面板 (幂等)
@@ -4907,6 +5286,44 @@ cmd_health() {
     fi
 }
 
+# --check-cron: 检查本项目的定时任务是否都在 crontab 里 (盘上有脚本却无 cron = 已停摆)
+cmd_check_cron() {
+    step "${ICON_CLOCK} 定时任务自检"
+    load_existing_env
+    local cron_now; cron_now=$(crontab -l 2>/dev/null || true)
+    local all_ok=true cs desc
+    echo ""
+    # 脚本名 -> 用途说明
+    local -a tasks=(
+        "backup_task.sh:每日备份"
+        "renew-cert.sh:证书续期"
+        "log_rotate.sh:日志轮转"
+        "monitor.sh:监控巡检"
+        "geoip_update.sh:GeoIP 库更新"
+        "f2b_bridge.sh:fail2ban 桥接"
+    )
+    for t in "${tasks[@]}"; do
+        cs="${t%%:*}"; desc="${t##*:}"
+        if [[ ! -f "$PROJECT_DIR/$cs" ]]; then
+            echo -e "  ${DIM}${ICON_INFO} $desc ($cs): 未安装，跳过${NC}"
+            continue
+        fi
+        if grep -qF "$PROJECT_DIR/$cs" <<< "$cron_now"; then
+            echo -e "  ${GREEN}${ICON_OK}${NC} $desc ($cs): 已调度"
+        else
+            echo -e "  ${RED}${ICON_FAIL}${NC} $desc ($cs): ${RED}脚本在但 crontab 缺失${NC}"
+            all_ok=false
+        fi
+    done
+    echo ""
+    if $all_ok; then
+        log "所有已安装的定时任务都在 crontab 中"
+    else
+        warn "有任务缺失。补回方法: 运行 $0 --reconfig (会幂等补装备份/续期/轮转)，"
+        warn "监控任务用 $0 --setup-monitor，fail2ban 用 $0 --setup-waf。"
+    fi
+}
+
 cmd_add_subdomain() {
     step "${ICON_GLOBE} 添加子域名"
 
@@ -4961,6 +5378,9 @@ server {
     ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256;
     ssl_prefer_server_ciphers off;
     add_header Alt-Svc 'h3=":443"; ma=86400' always;
+    add_header Strict-Transport-Security "max-age=63072000" always;
+    add_header X-Frame-Options SAMEORIGIN;
+    add_header X-Content-Type-Options nosniff;
 
 ${waf_include}
 
@@ -5099,6 +5519,111 @@ cmd_del_subdomain() {
     warn "DNS 解析记录需你自行在域名商处删除"
 }
 
+# ======================== 站点开关 ========================
+# 禁用/启用站点: nginx 只 include *.conf; 禁用 = 把站点 .conf 改名为 .conf.disabled,
+# 启用 = 改回。配置原样保留，可逆，不删任何文件。
+_site_conf_dir() {
+    if [[ "$NGINX_TYPE" == "linuxserver" ]]; then
+        echo "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
+    else
+        echo "$PROJECT_DIR/volumes/nginx/conf.d"
+    fi
+}
+
+# 按 server_name 找站点的配置文件 (含已禁用的 .disabled)。$1=域名, $2=glob 后缀
+_find_site_conf() {
+    local name="$1" suffix="$2" dir; dir=$(_site_conf_dir)
+    grep -rlE "server_name[[:space:]]+${name//./\\.};" "$dir"/*${suffix} 2>/dev/null | head -1 || true
+}
+
+cmd_disable_site() {
+    step "${ICON_GLOBE} 禁用站点"
+    load_existing_env
+    local dir; dir=$(_site_conf_dir)
+
+    # 列出当前启用的站点 (.conf, 非 .disabled)
+    local -a names=() files=()
+    local f sn
+    for f in "$dir"/*.conf; do
+        [[ -f "$f" ]] || continue
+        sn=$(grep -hoE "server_name[[:space:]]+[^;]+;" "$f" 2>/dev/null | head -1 \
+               | sed -E 's/server_name[[:space:]]+//; s/;//' | tr ' ' '\n' | grep -v '^_$' | head -1)
+        [[ -n "$sn" ]] || continue
+        names+=("$sn"); files+=("$f")
+    done
+    [[ ${#names[@]} -gt 0 ]] || { warn "没有已启用的站点"; return 0; }
+
+    local target="$1" idx=-1 i
+    if [[ -n "$target" ]]; then
+        [[ "$target" != *.* ]] && target="${target}.${DOMAIN}"
+        for i in "${!names[@]}"; do [[ "${names[$i]}" == "$target" ]] && idx=$i; done
+        [[ $idx -ge 0 ]] || error "未找到已启用的站点: $target"
+    else
+        echo ""; echo -e "  ${BOLD}已启用的站点:${NC}"
+        for i in "${!names[@]}"; do echo -e "  ${CYAN}$((i+1)))${NC} ${names[$i]}"; done
+        echo ""
+        printf "${GREEN}  选择要禁用的编号: ${NC}"; IFS= read -r ch || ch=""
+        [[ "$ch" =~ ^[0-9]+$ ]] && [[ "$ch" -ge 1 && "$ch" -le ${#names[@]} ]] || error "无效选择"
+        idx=$((ch-1))
+    fi
+
+    local conf="${files[$idx]}"
+    mv "$conf" "${conf}.disabled" || error "禁用失败"
+    cd "$PROJECT_DIR"
+    if docker compose exec -T nginx nginx -t >/dev/null 2>&1; then
+        docker compose exec -T nginx nginx -s reload >/dev/null 2>&1 || docker compose restart nginx
+        log "站点 ${names[$idx]} 已禁用 (配置保留为 $(basename "$conf").disabled)"
+    else
+        # 回滚: 配置测试失败说明禁用动作本身没问题, 但以防万一仍恢复
+        mv "${conf}.disabled" "$conf" 2>/dev/null || true
+        warn "nginx 配置测试异常，已回滚禁用操作"
+    fi
+}
+
+cmd_enable_site() {
+    step "${ICON_GLOBE} 启用站点"
+    load_existing_env
+    local dir; dir=$(_site_conf_dir)
+
+    # 列出已禁用的站点 (*.conf.disabled)
+    local -a names=() files=()
+    local f sn
+    for f in "$dir"/*.conf.disabled; do
+        [[ -f "$f" ]] || continue
+        sn=$(grep -hoE "server_name[[:space:]]+[^;]+;" "$f" 2>/dev/null | head -1 \
+               | sed -E 's/server_name[[:space:]]+//; s/;//' | tr ' ' '\n' | grep -v '^_$' | head -1)
+        [[ -n "$sn" ]] || continue
+        names+=("$sn"); files+=("$f")
+    done
+    [[ ${#names[@]} -gt 0 ]] || { warn "没有已禁用的站点"; return 0; }
+
+    local target="$1" idx=-1 i
+    if [[ -n "$target" ]]; then
+        [[ "$target" != *.* ]] && target="${target}.${DOMAIN}"
+        for i in "${!names[@]}"; do [[ "${names[$i]}" == "$target" ]] && idx=$i; done
+        [[ $idx -ge 0 ]] || error "未找到已禁用的站点: $target"
+    else
+        echo ""; echo -e "  ${BOLD}已禁用的站点:${NC}"
+        for i in "${!names[@]}"; do echo -e "  ${CYAN}$((i+1)))${NC} ${names[$i]}"; done
+        echo ""
+        printf "${GREEN}  选择要启用的编号: ${NC}"; IFS= read -r ch || ch=""
+        [[ "$ch" =~ ^[0-9]+$ ]] && [[ "$ch" -ge 1 && "$ch" -le ${#names[@]} ]] || error "无效选择"
+        idx=$((ch-1))
+    fi
+
+    local conf="${files[$idx]}"
+    local restored="${conf%.disabled}"
+    mv "$conf" "$restored" || error "启用失败"
+    cd "$PROJECT_DIR"
+    if docker compose exec -T nginx nginx -t >/dev/null 2>&1; then
+        docker compose exec -T nginx nginx -s reload >/dev/null 2>&1 || docker compose restart nginx
+        log "站点 ${names[$idx]} 已启用"
+    else
+        mv "$restored" "$conf" 2>/dev/null || true
+        warn "nginx 配置测试未通过，已回滚启用操作，请检查该站点配置"
+    fi
+}
+
 cmd_add_proxy() {
     step "${ICON_GLOBE} 添加反向代理配置"
 
@@ -5132,13 +5657,15 @@ cmd_add_proxy() {
     local upstream_proto="http"
     [[ "$proto_choice" == "2" ]] && upstream_proto="https"
     
-    local nginx_conf_dir
+    local nginx_conf_dir waf_include
     if [[ "$NGINX_TYPE" == "linuxserver" ]]; then
         nginx_conf_dir="$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
+        waf_include="    include /config/nginx/waf-guard.conf;"
     else
         nginx_conf_dir="$PROJECT_DIR/volumes/nginx/conf.d"
+        waf_include="    include /etc/nginx/waf-guard.conf;"
     fi
-    
+
     # 重复检测: 避免同一子域名反代被添加两次
     if grep -rqsE "server_name[[:space:]]+${proxy_sub}\.${DOMAIN};" "$nginx_conf_dir/" 2>/dev/null; then
         error "子域名 ${proxy_sub}.${DOMAIN} 已存在配置，请勿重复添加"
@@ -5179,6 +5706,8 @@ server {
     add_header Strict-Transport-Security "max-age=63072000" always;
     add_header X-Frame-Options SAMEORIGIN;
     add_header X-Content-Type-Options nosniff;
+
+${waf_include}
 
     location / {
         proxy_pass ${upstream_proto}://${proxy_sub}_backend;
@@ -5344,35 +5873,9 @@ cmd_rebuild_php() {
         2)
             echo ""
             echo -e "  ${BOLD}选择 PHP 版本:${NC}"
-            echo -e "  ${CYAN}1)${NC} PHP 7.4  ${DIM}(旧版本，兼容性好)${NC}"
-            echo -e "  ${CYAN}2)${NC} PHP 8.0"
-            echo -e "  ${CYAN}3)${NC} PHP 8.1"
-            echo -e "  ${CYAN}4)${NC} PHP 8.2  ${GREEN}← 推荐${NC}"
-            echo -e "  ${CYAN}5)${NC} PHP 8.3"
-            echo -e "  ${CYAN}6)${NC} PHP 8.4  ${DIM}(最新版本)${NC}"
-            echo -e "  ${CYAN}7)${NC} 自定义版本"
-            echo ""
-            printf "${GREEN}  请选择 [1-7]: ${NC}"
-            IFS= read -r ver_choice || ver_choice=""
-            
-            case "$ver_choice" in
-                1) PHP_VERSION="7.4" ;;
-                2) PHP_VERSION="8.0" ;;
-                3) PHP_VERSION="8.1" ;;
-                4) PHP_VERSION="8.2" ;;
-                5) PHP_VERSION="8.3" ;;
-                6) PHP_VERSION="8.4" ;;
-                7)
-                    printf "${GREEN}  请输入自定义版本号 (如 8.2): ${NC}"
-                    IFS= read -r custom_ver || custom_ver=""
-                    PHP_VERSION="${custom_ver:-8.2}"
-                    ;;
-                *)
-                    warn "无效选择，使用当前版本"
-                    PHP_VERSION="$current_version"
-                    ;;
-            esac
-            
+            # 空回车/无效输入沿用当前版本 (default_ver=$current_version)，与原行为一致
+            prompt_php_version "$current_version"
+
             # 更新 .env 文件中的版本 (cross-platform sed)
             if [[ "$PHP_VERSION" != "$current_version" ]]; then
                 if [[ "$(uname)" == "Darwin" ]]; then
@@ -5489,35 +5992,9 @@ cmd_rebuild_mysql() {
         2)
             echo ""
             echo -e "  ${BOLD}选择数据库版本:${NC}"
-            echo -e "  ${CYAN}1)${NC} MariaDB 10.6  ${DIM}(LTS 长期支持)${NC}"
-            echo -e "  ${CYAN}2)${NC} MariaDB 10.11 ${GREEN}← 推荐 (LTS)${NC}"
-            echo -e "  ${CYAN}3)${NC} MariaDB 11.0"
-            echo -e "  ${CYAN}4)${NC} MariaDB 11.2"
-            echo -e "  ${CYAN}5)${NC} MariaDB 11.4  ${DIM}(最新稳定版)${NC}"
-            echo -e "  ${CYAN}6)${NC} MySQL 8.0     ${DIM}(使用官方 MySQL)${NC}"
-            echo -e "  ${CYAN}7)${NC} 自定义版本"
-            echo ""
-            printf "${GREEN}  请选择 [1-7]: ${NC}"
-            IFS= read -r ver_choice || ver_choice=""
-            
-            case "$ver_choice" in
-                1) MARIADB_VERSION="10.6" ;;
-                2) MARIADB_VERSION="10.11" ;;
-                3) MARIADB_VERSION="11.0" ;;
-                4) MARIADB_VERSION="11.2" ;;
-                5) MARIADB_VERSION="11.4" ;;
-                6) MARIADB_VERSION="mysql:8.0" ;;
-                7)
-                    printf "${GREEN}  请输入版本号 (如 10.11 或 mysql:8.0): ${NC}"
-                    IFS= read -r custom_ver || custom_ver=""
-                    MARIADB_VERSION="${custom_ver:-10.11}"
-                    ;;
-                *)
-                    warn "无效选择，使用当前版本"
-                    MARIADB_VERSION="$current_version"
-                    ;;
-            esac
-            
+            # 空回车/无效输入沿用当前版本 (default_ver=$current_version)，与原行为一致
+            prompt_mariadb_version "$current_version"
+
             local new_image=$(get_mariadb_image)
             
             # 更新 .env 文件 (cross-platform sed)
@@ -5598,6 +6075,177 @@ cmd_rebuild_mysql() {
     fi
 }
 
+# --update-images: 把所有服务拉到最新基础镜像并重建容器 (安全补丁)，不动数据卷。
+# 自建镜像 (php / official nginx) 用 build --pull 拉新基础层后重建;
+# 直拉镜像 (mysql/redis/certbot/phpmyadmin/非官方 nginx) 用 compose pull。
+cmd_update_images() {
+    [[ $EUID -ne 0 ]] && error "请使用 root 或 sudo 运行"
+    step "${ICON_ROCKET} 更新基础镜像并重建 (不动数据)"
+    load_existing_env
+    cd "$PROJECT_DIR" 2>/dev/null || error "项目目录不存在"
+
+    local built_desc="PHP"
+    [[ "$NGINX_TYPE" == "official" ]] && built_desc="PHP 与 official Nginx"
+    echo ""
+    echo -e "  ${DIM}将拉取各服务的最新镜像并重建容器。${NC}${BOLD}数据库数据 / 证书 / 网站文件不受影响${NC}${DIM}。${NC}"
+    echo -e "  ${DIM}自建镜像 (${built_desc}) 会重新构建，首次可能耗时几分钟。${NC}"
+    echo ""
+    printf "${GREEN}  确认继续? [y/N]: ${NC}"
+    local c; IFS= read -r c || c=""
+    [[ "$c" =~ ^[Yy]$ ]] || { info "操作已取消"; return 0; }
+
+    # 1) 拉取直拉型镜像的最新版 (mysql/redis/certbot/phpmyadmin/非官方 nginx)。
+    #    compose pull 会跳过 build 型服务对应的本地镜像名 (拉不到就忽略单个失败)。
+    info "拉取基础镜像 (mysql / redis / certbot / 可选 phpmyadmin / 非官方 nginx)..."
+    local pull_svcs=(mysql redis certbot)
+    [[ "${INSTALL_PHPMYADMIN:-no}" == "yes" ]] && pull_svcs+=(phpmyadmin)
+    [[ "$NGINX_TYPE" != "official" ]] && pull_svcs+=(nginx)
+    local s
+    for s in "${pull_svcs[@]}"; do
+        docker compose pull "$s" 2>/dev/null && log "已拉取: $s" || warn "拉取 $s 失败 (跳过)"
+    done
+
+    # 2) 重建自建镜像: build --pull 先拉新基础层 (php:*-fpm-alpine / nginx:alpine) 再构建
+    info "重建 PHP 镜像 (拉取最新 php 基础层)..."
+    docker compose build --pull php || warn "PHP 镜像构建失败"
+    if [[ "$NGINX_TYPE" == "official" ]]; then
+        info "重建官方 Nginx 镜像 (拉取最新 nginx:alpine + 重编 GeoIP2)..."
+        docker compose build --pull --no-cache nginx || warn "Nginx 镜像构建失败"
+    fi
+
+    # 3) 重建容器应用新镜像 (保留卷)
+    info "重建容器..."
+    docker compose up -d
+    sleep 3
+
+    # 4) 校验 nginx 配置并重载
+    if docker compose exec -T nginx nginx -t >/dev/null 2>&1; then
+        docker compose exec -T nginx nginx -s reload >/dev/null 2>&1 || true
+    fi
+
+    # 5) 清理悬空镜像 (更新后旧层无标签, 占空间)
+    info "清理悬空旧镜像..."
+    docker image prune -f >/dev/null 2>&1 || true
+
+    echo ""
+    log "镜像更新完成！"
+    echo -e "  ${BOLD}当前版本:${NC}"
+    docker compose exec -T nginx nginx -v 2>&1 | sed 's/^/    /' || true
+    docker compose exec -T php php -v 2>/dev/null | head -1 | sed 's/^/    /' || true
+    docker compose exec -T mysql sh -c 'mariadb --version 2>/dev/null || mysql --version 2>/dev/null' | sed 's/^/    /' || true
+    echo ""
+    echo -e "  ${DIM}数据库数据 / 证书 / 网站文件均未改动。可运行 $0 --health 检查。${NC}"
+}
+
+# --set-rate-limit: 调整 nginx 限流 (速率/突发/并发)，写入 .env 并重生成配置后重载。
+cmd_set_rate_limit() {
+    step "${ICON_GEAR} 调整请求限流"
+    load_existing_env
+    detect_server_config
+    cd "$PROJECT_DIR" 2>/dev/null || error "项目目录不存在"
+
+    local cur_rps="${RATE_LIMIT_RPS:-20}" cur_burst="${RATE_LIMIT_BURST:-50}" cur_conn="${RATE_LIMIT_CONN:-30}"
+    echo ""
+    echo -e "  ${BOLD}当前限流:${NC} 速率 ${CYAN}${cur_rps}r/s${NC}, 突发 ${CYAN}${cur_burst}${NC}, 单IP并发 ${CYAN}${cur_conn}${NC}"
+    echo -e "  ${DIM}速率=平均每秒请求数; 突发=瞬时允许排队的额外请求; 并发=单 IP 同时连接数上限。${NC}"
+    echo -e "  ${DIM}超限返回 429 (被 fail2ban 累计封禁)。调高可容纳更大流量，调低更严格防 CC。${NC}"
+    echo ""
+    local rps burst conn v
+    printf "${GREEN}  速率 r/s [%s]: ${NC}" "$cur_rps";    IFS= read -r rps   || rps=""
+    printf "${GREEN}  突发 burst [%s]: ${NC}" "$cur_burst"; IFS= read -r burst || burst=""
+    printf "${GREEN}  单IP并发 [%s]: ${NC}" "$cur_conn";    IFS= read -r conn  || conn=""
+    rps="${rps:-$cur_rps}"; burst="${burst:-$cur_burst}"; conn="${conn:-$cur_conn}"
+    # 全是正整数
+    for v in "$rps" "$burst" "$conn"; do
+        [[ "$v" =~ ^[1-9][0-9]*$ ]] || error "必须是正整数: $v"
+    done
+
+    # 写入 .env (幂等: 有则替换, 无则追加) —— 供 setup_nginx_main_config / setup_waf_guard 读取
+    local envf="$PROJECT_DIR/.env" k vpair
+    for vpair in "RATE_LIMIT_RPS=$rps" "RATE_LIMIT_BURST=$burst" "RATE_LIMIT_CONN=$conn"; do
+        k="${vpair%%=*}"
+        if grep -q "^$k=" "$envf" 2>/dev/null; then
+            sed -i "s|^$k=.*|$vpair|" "$envf"
+        else
+            echo "$vpair" >> "$envf"
+        fi
+    done
+    # 导出给本进程后续的生成函数使用
+    export RATE_LIMIT_RPS="$rps" RATE_LIMIT_BURST="$burst" RATE_LIMIT_CONN="$conn"
+
+    # 备份当前配置以便回滚
+    local bk; bk="$(mktemp /tmp/lnmp-rate-backup.XXXXXX.tar)"
+    local paths=()
+    if [[ "$NGINX_TYPE" == "linuxserver" ]]; then
+        [[ -f "$PROJECT_DIR/volumes/nginx/config/nginx/nginx.conf" ]] && paths+=(volumes/nginx/config/nginx/nginx.conf)
+        [[ -f "$PROJECT_DIR/volumes/nginx/config/nginx/waf-guard.conf" ]] && paths+=(volumes/nginx/config/nginx/waf-guard.conf)
+    else
+        [[ -f "$PROJECT_DIR/volumes/nginx/nginx.conf" ]] && paths+=(volumes/nginx/nginx.conf)
+        [[ -f "$PROJECT_DIR/volumes/nginx/waf-guard.conf" ]] && paths+=(volumes/nginx/waf-guard.conf)
+    fi
+    tar -C "$PROJECT_DIR" -cf "$bk" "${paths[@]}" 2>/dev/null || bk=""
+
+    info "重新生成 nginx 主配置与 WAF 守卫片段..."
+    setup_nginx_main_config
+    setup_waf_guard
+
+    if docker compose exec -T nginx nginx -t >/dev/null 2>&1; then
+        docker compose exec -T nginx nginx -s reload >/dev/null 2>&1 || docker compose restart nginx
+        [[ -n "$bk" && -f "$bk" ]] && rm -f "$bk"
+        log "限流已更新: 速率 ${rps}r/s, 突发 ${burst}, 并发 ${conn}"
+    else
+        warn "nginx 配置校验未通过，正在回滚..."
+        [[ -n "$bk" && -f "$bk" ]] && tar -C "$PROJECT_DIR" -xf "$bk" 2>/dev/null
+        docker compose exec -T nginx nginx -s reload >/dev/null 2>&1 || true
+        [[ -n "$bk" && -f "$bk" ]] && rm -f "$bk"
+        error "已回滚到调整前的配置"
+    fi
+}
+
+# ======================== Redis 运维 ========================
+# --redis-cli [子命令]: 无参数=进入交互 redis-cli; info=内存统计; flush=清空(需确认);
+# 其余参数原样透传给 redis-cli。密码走 REDISCLI_AUTH 环境变量, 不用 -a (不进 ps、不告警)。
+cmd_redis_cli() {
+    load_existing_env
+    cd "$PROJECT_DIR" 2>/dev/null || error "项目目录不存在"
+    [[ -n "${REDIS_PASSWORD:-}" ]] || error ".env 中缺少 REDIS_PASSWORD"
+    docker compose ps redis 2>/dev/null | grep -q "Up" || error "Redis 容器未运行，请先 $0 --restart"
+
+    local sub="$1"; shift 2>/dev/null || true
+    case "$sub" in
+        ""|shell|cli)
+            # 交互式。-T 不加 (需要 TTY)；REDISCLI_AUTH 经 -e 从宿主机环境继承 (不进 ps)
+            info "进入 Redis 交互终端 (exit 退出)..."
+            REDISCLI_AUTH="$REDIS_PASSWORD" docker compose exec -e REDISCLI_AUTH redis redis-cli
+            ;;
+        info|mem|memory)
+            step "${ICON_DATABASE} Redis 内存统计"
+            REDISCLI_AUTH="$REDIS_PASSWORD" docker compose exec -T -e REDISCLI_AUTH redis \
+                redis-cli INFO memory 2>/dev/null \
+                | grep -E "used_memory_human|used_memory_peak_human|maxmemory_human|maxmemory_policy|mem_fragmentation_ratio" \
+                | sed 's/\r//; s/^/  /'
+            echo ""
+            echo -e "  ${BOLD}键数量 (各 DB):${NC}"
+            REDISCLI_AUTH="$REDIS_PASSWORD" docker compose exec -T -e REDISCLI_AUTH redis \
+                redis-cli INFO keyspace 2>/dev/null | grep -E "^db[0-9]+:" | sed 's/\r//; s/^/  /' \
+                || echo "  (无数据)"
+            ;;
+        flush|flushall)
+            warn "将清空 Redis 所有数据 (FLUSHALL)，此操作不可恢复！"
+            printf "${YELLOW}  确认清空? 输入 'yes' 继续: ${NC}"
+            local c; IFS= read -r c || c=""
+            [[ "$c" == "yes" ]] || { info "操作已取消"; return 0; }
+            REDISCLI_AUTH="$REDIS_PASSWORD" docker compose exec -T -e REDISCLI_AUTH redis \
+                redis-cli FLUSHALL 2>/dev/null && log "Redis 已清空" || warn "清空失败"
+            ;;
+        *)
+            # 透传任意 redis-cli 命令，如: --redis-cli KEYS '*'
+            REDISCLI_AUTH="$REDIS_PASSWORD" docker compose exec -T -e REDISCLI_AUTH redis \
+                redis-cli "$sub" "$@" 2>/dev/null
+            ;;
+    esac
+}
+
 # 重置 MySQL/MariaDB root 密码 (使用 skip-grant-tables, 不影响数据)
 cmd_reset_mysql_password() {
     step "${ICON_LOCK} 重置 MySQL/MariaDB root 密码"
@@ -5639,14 +6287,15 @@ cmd_reset_mysql_password() {
     case "$pass_choice" in
         1|"") new_pass=$(generate_strong_password) ;;
         2)
-            printf "${GREEN}  请输入新密码 (建议仅字母和数字, >=12 位): ${NC}"
-            IFS= read -r new_pass || new_pass=""
+            # 静默输入 (不回显)，并限制字符集为对 .env/sed/两种解析器都安全的集合:
+            # 含 | & / 等会破坏下面写回 .env/.credentials 的 sed，导致数据库已改密但
+            # 配置文件没同步 —— 应用/备份/健康检查全部连不上且无记录的正确密码。
+            printf "${GREEN}  请输入新密码 (允许 A-Z a-z 0-9 及 ._-+=@, >=12 位): ${NC}"
+            IFS= read -rs new_pass || new_pass=""
+            echo ""
             [[ -n "$new_pass" ]] || error "密码不能为空"
-            if [[ "$new_pass" =~ [^a-zA-Z0-9] ]]; then
-                warn "检测到特殊字符，为避免转义问题，建议仅使用字母和数字"
-                printf "${YELLOW}  仍要继续? [y/N]: ${NC}"
-                IFS= read -r sp_confirm || sp_confirm=""
-                [[ "$sp_confirm" =~ ^[Yy]$ ]] || { info "操作已取消"; return 0; }
+            if [[ ! "$new_pass" =~ ^[A-Za-z0-9._+=@-]+$ ]]; then
+                error "密码含不安全字符，只允许 A-Z a-z 0-9 及 ._-+=@ (避免破坏配置文件解析)"
             fi
             ;;
         *) info "操作已取消"; return 0 ;;
@@ -5741,6 +6390,375 @@ cmd_reset_mysql_password() {
     fi
 }
 
+# ======================== 站点级数据库管理 ========================
+# 库/用户名白名单: 只允许字母数字下划线，首字符非数字。防 SQL 注入与 .env/shell 解析问题。
+_valid_db_name() {
+    [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
+}
+
+# 系统库判定 (不参与业务库列表/备份)
+_is_system_db() {
+    case "$1" in
+        mysql|sys|information_schema|performance_schema) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# 确认 mysql 容器在运行且记录的 root 密码可用；否则 error 退出。
+# 成功后把可用密码放进全局 MYSQL_ROOT_PASS。
+_mysql_ensure_up() {
+    cd "$PROJECT_DIR" 2>/dev/null || error "项目目录不存在"
+    docker compose ps mysql 2>/dev/null | grep -q "Up" || error "MySQL 容器未运行，请先 $0 --restart"
+    [[ -n "${MYSQL_ROOT_PASS:-}" ]] || error ".env 中缺少 MYSQL_ROOT_PASS"
+    if ! MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+        sh -c "mariadb -uroot -e 'SELECT 1' 2>/dev/null || mysql -uroot -e 'SELECT 1' 2>/dev/null" >/dev/null 2>&1; then
+        error "无法用记录的 root 密码连接数据库，请先 $0 --reset-mysql-password"
+    fi
+}
+
+# 以 root 跑一段 SQL (从 stdin)。自动 mariadb/mysql 回退；密码走 MYSQL_PWD 不进 ps。
+# 用法: echo "SQL;" | _mysql_root_exec [附加库参数]
+_mysql_root_exec() {
+    MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+        sh -c "mariadb -uroot \"\$@\" 2>/dev/null || mysql -uroot \"\$@\"" _ "$@"
+}
+
+# 探测容器内可用的 dump 命令 (mariadb-dump 优先，回退 mysqldump)
+_mysql_dump_cmd() {
+    local ct="${PROJECT_NAME:-lnmp}_mysql"
+    if docker exec "$ct" sh -c 'command -v mariadb-dump' >/dev/null 2>&1; then
+        echo "mariadb-dump"
+    else
+        echo "mysqldump"
+    fi
+}
+
+# --add-site-db [name]: 建库 + 独立用户 + 随机密码 + 授权仅该库 + 写 .credentials
+cmd_add_site_db() {
+    step "${ICON_DATABASE} 添加站点数据库"
+    load_existing_env
+    _mysql_ensure_up
+
+    local dbname="$1"
+    if [[ -z "$dbname" ]]; then
+        printf "${GREEN}  数据库名 (字母/数字/下划线): ${NC}"
+        IFS= read -r dbname || dbname=""
+    fi
+    [[ -n "$dbname" ]] || error "数据库名不能为空"
+    _valid_db_name "$dbname" || error "非法数据库名 '$dbname': 只允许字母数字下划线，且不以数字开头"
+    _is_system_db "$dbname" && error "'$dbname' 是系统库名，请换一个"
+
+    # 库已存在则停手 (不覆盖已有数据/用户)
+    if echo "SHOW DATABASES LIKE '${dbname}';" | _mysql_root_exec | grep -qx "$dbname"; then
+        error "数据库 '$dbname' 已存在，未做任何改动"
+    fi
+
+    local dbuser="${dbname}_user"
+    local dbpass; dbpass=$(generate_strong_password 20)
+
+    info "创建数据库与用户..."
+    # 单独一段 SQL 一次性执行；用户按 '%' (容器网络内 php 可连)
+    if ! printf '%s\n' \
+        "CREATE DATABASE IF NOT EXISTS \`${dbname}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" \
+        "CREATE USER IF NOT EXISTS '${dbuser}'@'%' IDENTIFIED BY '${dbpass}';" \
+        "GRANT ALL PRIVILEGES ON \`${dbname}\`.* TO '${dbuser}'@'%';" \
+        "FLUSH PRIVILEGES;" \
+        | _mysql_root_exec; then
+        error "创建失败，请检查: docker compose logs mysql"
+    fi
+
+    # 追加写入 .credentials (每个站点库一段，幂等: 先删同名库旧段)
+    if [[ -f "$CREDENTIALS_FILE" ]]; then
+        sed -i "/^站点库 ${dbname} /d" "$CREDENTIALS_FILE" 2>/dev/null || true
+    fi
+    {
+        echo "站点库 ${dbname} 用户: ${dbuser}"
+        echo "站点库 ${dbname} 密码: ${dbpass}"
+    } >> "$CREDENTIALS_FILE"
+    chmod 600 "$CREDENTIALS_FILE" 2>/dev/null || true
+
+    echo ""
+    log "站点数据库创建成功！"
+    echo -e "  ${BOLD}应用连接信息:${NC}"
+    echo -e "    主机: ${CYAN}mysql${NC}  端口: ${CYAN}3306${NC}"
+    echo -e "    数据库: ${CYAN}${dbname}${NC}"
+    echo -e "    用户名: ${CYAN}${dbuser}${NC}"
+    echo -e "    密码:   ${GREEN}${dbpass}${NC}"
+    echo -e "  ${DIM}已追加保存到 $CREDENTIALS_FILE${NC}"
+}
+
+# --list-db: 列出业务库及占用大小 (跳过系统库)
+cmd_list_db() {
+    step "${ICON_DATABASE} 数据库列表"
+    load_existing_env
+    _mysql_ensure_up
+
+    echo ""
+    printf "  ${BOLD}%-32s %12s${NC}\n" "数据库" "大小(MB)"
+    echo -e "  ${DIM}----------------------------------------------${NC}"
+    # 用 information_schema 一次查出各库大小，宿主机侧过滤系统库
+    echo "SELECT table_schema, ROUND(SUM(data_length+index_length)/1024/1024,2) FROM information_schema.tables GROUP BY table_schema;" \
+        | _mysql_root_exec -N 2>/dev/null \
+        | while read -r name size; do
+            [[ -n "$name" ]] || continue
+            _is_system_db "$name" && continue
+            printf "  %-32s %12s\n" "$name" "${size:-0.00}"
+          done
+    echo ""
+}
+
+# --backup-db [name]: dump 单个业务库到 backups/
+cmd_backup_db() {
+    step "${ICON_DATABASE} 备份单个数据库"
+    load_existing_env
+    _mysql_ensure_up
+
+    local dbname="$1"
+    if [[ -z "$dbname" ]]; then
+        printf "${GREEN}  要备份的数据库名: ${NC}"
+        IFS= read -r dbname || dbname=""
+    fi
+    [[ -n "$dbname" ]] || error "数据库名不能为空"
+    _valid_db_name "$dbname" || error "非法数据库名 '$dbname'"
+    _is_system_db "$dbname" && error "拒绝备份系统库 '$dbname'"
+    # 库必须存在
+    echo "SHOW DATABASES LIKE '${dbname}';" | _mysql_root_exec | grep -qx "$dbname" \
+        || error "数据库 '$dbname' 不存在"
+
+    mkdir -p "$BACKUP_DIR"
+    local ts; ts=$(date +%Y%m%d_%H%M%S)
+    local out="$BACKUP_DIR/sitedb_${dbname}_${ts}.sql"
+    local dump; dump=$(_mysql_dump_cmd)
+
+    info "导出中 (使用 $dump)..."
+    umask 077
+    # --single-transaction 不锁表; 先写 .partial, 完整才改名
+    if MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+        "$dump" -uroot --single-transaction --routines --events "$dbname" > "$out.partial" 2>/dev/null \
+       && tail -n 3 "$out.partial" | grep -q 'Dump completed'; then
+        mv -f "$out.partial" "$out"
+        log "备份完成: $out ($(du -h "$out" 2>/dev/null | cut -f1))"
+    else
+        rm -f "$out.partial"
+        error "备份失败，请检查: docker compose logs mysql"
+    fi
+}
+
+# --restore-db [name] [file]: 从 .sql/.sql.gz 恢复单库 (覆盖性操作, 需确认)
+cmd_restore_db() {
+    step "${ICON_DATABASE} 恢复单个数据库"
+    load_existing_env
+    _mysql_ensure_up
+
+    local dbname="$1" file="$2"
+    if [[ -z "$dbname" ]]; then
+        printf "${GREEN}  目标数据库名: ${NC}"; IFS= read -r dbname || dbname=""
+    fi
+    [[ -n "$dbname" ]] || error "数据库名不能为空"
+    _valid_db_name "$dbname" || error "非法数据库名 '$dbname'"
+    _is_system_db "$dbname" && error "拒绝向系统库 '$dbname' 导入"
+    if [[ -z "$file" ]]; then
+        printf "${GREEN}  SQL 文件路径 (.sql 或 .sql.gz): ${NC}"; IFS= read -r file || file=""
+    fi
+    [[ -f "$file" ]] || error "文件不存在: $file"
+
+    echo ""
+    echo -e "  ${YELLOW}${ICON_WARN} 将把 ${BOLD}$file${NC}${YELLOW} 导入数据库 ${BOLD}$dbname${NC}"
+    echo -e "  ${DIM}若库中已有同名表，数据会被覆盖。${NC}"
+    printf "${YELLOW}  确认继续? [y/N]: ${NC}"
+    local c; IFS= read -r c || c=""
+    [[ "$c" =~ ^[Yy]$ ]] || { info "操作已取消"; return 0; }
+
+    # 库不存在则先建 (空库, utf8mb4)
+    if ! echo "SHOW DATABASES LIKE '${dbname}';" | _mysql_root_exec | grep -qx "$dbname"; then
+        info "目标库不存在，先创建..."
+        echo "CREATE DATABASE \`${dbname}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" | _mysql_root_exec \
+            || error "创建目标库失败"
+    fi
+
+    info "导入中..."
+    # -T 关键: 重定向文件进容器。.gz 先 gunzip 管道解压。
+    local ok=0
+    if [[ "$file" == *.gz ]]; then
+        gunzip -c "$file" | MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+            sh -c "mariadb -uroot '$dbname' 2>/dev/null || mysql -uroot '$dbname'" && ok=1
+    else
+        MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+            sh -c "mariadb -uroot '$dbname' 2>/dev/null || mysql -uroot '$dbname'" < "$file" && ok=1
+    fi
+    [[ $ok -eq 1 ]] || error "导入失败，请检查: docker compose logs mysql"
+    log "恢复完成: $file -> $dbname"
+}
+
+# ======================== 一键迁移 / 恢复 ========================
+# 打包"业务库 + 网站文件 + 站点配置 + 证书 + .env/.credentials"成单个归档，
+# 可在新机用 --import 恢复。刻意跳过 mysql 系统库 (账号权限表)，避免整库导入
+# 覆盖新环境 root 密码 (README 强调的坑)；站点用户在 --import 时按 .credentials 重建。
+cmd_export() {
+    step "${ICON_FOLDER} 导出整站 (迁移归档)"
+    load_existing_env
+    _mysql_ensure_up
+
+    mkdir -p "$BACKUP_DIR"
+    local ts; ts=$(date +%Y%m%d_%H%M%S)
+    local work; work=$(mktemp -d "$BACKUP_DIR/.export_${ts}.XXXXXX") || error "无法创建临时目录"
+    # 失败/中断时清理临时目录。必须含 EXIT: error() 用 exit 退出，RETURN trap 不会在 exit 时触发，
+    # 否则失败会残留一个 0700 临时目录，内含明文 .env/.credentials 与整库 dump。
+    trap 'rm -rf "$work" 2>/dev/null' RETURN EXIT INT TERM
+    umask 077
+
+    # 1) 业务库 dump (所有非系统库，一个文件，含 CREATE DATABASE)
+    info "导出业务数据库..."
+    local dbs; dbs=$(echo "SHOW DATABASES;" | _mysql_root_exec -N 2>/dev/null)
+    local biz=() d
+    while IFS= read -r d; do
+        [[ -n "$d" ]] || continue
+        _is_system_db "$d" || biz+=("$d")
+    done <<< "$dbs"
+    if [[ ${#biz[@]} -eq 0 ]]; then
+        warn "未发现业务数据库，仅导出文件与配置"
+    else
+        info "业务库: ${biz[*]}"
+        local dump; dump=$(_mysql_dump_cmd)
+        # --databases 保留每个库的 CREATE DATABASE / USE 语句，导入时自动建库
+        if ! MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+            "$dump" -uroot --single-transaction --routines --events --databases "${biz[@]}" \
+            > "$work/databases.sql" 2>/dev/null \
+           || ! tail -n 3 "$work/databases.sql" | grep -q 'Dump completed'; then
+            error "数据库导出失败，请检查: docker compose logs mysql"
+        fi
+    fi
+
+    # 2) 配置与凭据 (.env 含 root 密码/域名/NGINX_TYPE/子域名; .credentials 含站点库账号)
+    cp -p "$PROJECT_DIR/.env" "$work/env.bak" 2>/dev/null || error "缺少 .env"
+    [[ -f "$CREDENTIALS_FILE" ]] && cp -p "$CREDENTIALS_FILE" "$work/credentials.bak" 2>/dev/null || true
+    [[ -f "$PROJECT_DIR/.rclone-backup.env" ]] && cp -p "$PROJECT_DIR/.rclone-backup.env" "$work/rclone-backup.env.bak" 2>/dev/null || true
+
+    # 3) 打包: 网站文件 + 证书 + 站点配置目录 (随 NGINX_TYPE) + 上面的 dump/配置
+    info "打包网站文件、证书与站点配置..."
+    local pack=(-C "$work" .)   # 先把 work 里的内容纳入归档根
+    local rel_paths=()
+    [[ -d "$PROJECT_DIR/volumes/php/www" ]] && rel_paths+=(volumes/php/www)
+    [[ -d "$PROJECT_DIR/certbot/conf" ]] && rel_paths+=(certbot/conf)
+    if [[ "$NGINX_TYPE" == "linuxserver" ]]; then
+        [[ -d "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs" ]] && rel_paths+=(volumes/nginx/config/nginx/site-confs)
+    else
+        [[ -d "$PROJECT_DIR/volumes/nginx/conf.d" ]] && rel_paths+=(volumes/nginx/conf.d)
+    fi
+
+    local archive="$BACKUP_DIR/lnmp-export_${ts}.tar.gz"
+    # 两个来源: work/ (dump+配置, 放归档根) 与 PROJECT_DIR 下的相对路径 (原样保留层级)
+    if ! tar -czf "$archive" -C "$work" . -C "$PROJECT_DIR" "${rel_paths[@]}" 2>/dev/null; then
+        error "打包失败"
+    fi
+    chmod 600 "$archive"
+
+    echo ""
+    log "导出完成: $archive ($(du -h "$archive" 2>/dev/null | cut -f1))"
+    echo -e "  ${DIM}归档含: 业务库 / 网站文件 / 证书 / 站点配置 / .env / .credentials${NC}"
+    echo -e "  ${DIM}不含 mysql 系统库 (账号表)，避免覆盖新环境 root 密码。${NC}"
+    echo ""
+    echo -e "  ${BOLD}迁移到新机:${NC}"
+    echo -e "    ${DIM}1. 在新机先完成一次全新安装 (./deploy.sh)，域名可先用同一个${NC}"
+    echo -e "    ${DIM}2. 把归档拷到新机的 ${CYAN}backups/${NC}${DIM} 或任意路径${NC}"
+    echo -e "    ${DIM}3. 运行: ${CYAN}./deploy.sh --import $archive${NC}"
+}
+
+# --import <archive>: 把 --export 的归档恢复到当前 (已安装的) 环境。
+# 恢复 www/证书/站点配置 + 导入业务库 + 按 .credentials 重建站点用户 (用当前环境 root，
+# 绝不改 root 密码)。
+cmd_import() {
+    step "${ICON_FOLDER} 导入整站 (迁移恢复)"
+    local archive="$1"
+    [[ -n "$archive" ]] || error "用法: $0 --import <归档文件.tar.gz>"
+    [[ -f "$archive" ]] || error "归档不存在: $archive"
+    load_existing_env
+    _mysql_ensure_up
+
+    echo ""
+    echo -e "  ${YELLOW}${ICON_WARN} 将把归档恢复到当前部署 ${BOLD}$PROJECT_DIR${NC}"
+    echo -e "  ${DIM}会覆盖同名网站文件与站点配置、导入业务库 (同名表数据被覆盖)。${NC}"
+    echo -e "  ${DIM}当前环境的 root 密码保持不变 (不导入 mysql 系统库)。${NC}"
+    printf "${YELLOW}  确认继续? [y/N]: ${NC}"
+    local c; IFS= read -r c || c=""
+    [[ "$c" =~ ^[Yy]$ ]] || { info "操作已取消"; return 0; }
+
+    local work; work=$(mktemp -d "/tmp/lnmp-import.XXXXXX") || error "无法创建临时目录"
+    # 含 EXIT: error() 用 exit 退出，RETURN trap 不触发，否则残留解包出的明文 .env/.credentials
+    trap 'rm -rf "$work" 2>/dev/null' RETURN EXIT INT TERM
+    info "解包归档..."
+    tar -xzf "$archive" -C "$work" 2>/dev/null || error "解包失败 (归档损坏或非本工具导出)"
+    [[ -f "$work/env.bak" ]] || error "归档缺少 env.bak，可能不是 --export 生成的归档"
+
+    # 1) 恢复文件: 网站 / 证书 / 站点配置 (存在才覆盖)
+    info "恢复网站文件、证书与站点配置..."
+    [[ -d "$work/volumes/php/www" ]] && { mkdir -p "$PROJECT_DIR/volumes/php"; cp -a "$work/volumes/php/www/." "$PROJECT_DIR/volumes/php/www/"; }
+    [[ -d "$work/certbot/conf" ]] && { mkdir -p "$PROJECT_DIR/certbot"; cp -a "$work/certbot/conf/." "$PROJECT_DIR/certbot/conf/"; }
+    if [[ -d "$work/volumes/nginx/config/nginx/site-confs" ]]; then
+        mkdir -p "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
+        cp -a "$work/volumes/nginx/config/nginx/site-confs/." "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs/"
+    fi
+    if [[ -d "$work/volumes/nginx/conf.d" ]]; then
+        mkdir -p "$PROJECT_DIR/volumes/nginx/conf.d"
+        cp -a "$work/volumes/nginx/conf.d/." "$PROJECT_DIR/volumes/nginx/conf.d/"
+    fi
+
+    # 2) 导入业务库 (dump 含 CREATE DATABASE / USE，自动建库)
+    if [[ -f "$work/databases.sql" ]]; then
+        info "导入业务数据库..."
+        MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+            sh -c "mariadb -uroot 2>/dev/null || mysql -uroot" < "$work/databases.sql" \
+            || error "数据库导入失败，请检查: docker compose logs mysql"
+    else
+        info "归档无数据库 dump，跳过数据导入"
+    fi
+
+    # 3) 按归档的 .credentials 重建站点库用户 (不导系统库，所以用户要重建)。
+    #    用当前环境 root 执行；账号密码与旧环境一致，迁移来的应用配置无需改。
+    if [[ -f "$work/credentials.bak" ]]; then
+        info "重建站点数据库用户..."
+        local dbn usr pwd line
+        # 从 "站点库 <db> 用户: <user>" 与 "站点库 <db> 密码: <pwd>" 成对解析
+        while IFS= read -r line; do
+            dbn=$(sed -n 's/^站点库 \(.*\) 用户: .*/\1/p' <<< "$line")
+            [[ -n "$dbn" ]] || continue
+            usr=$(sed -n 's/^站点库 .* 用户: \(.*\)/\1/p' <<< "$line")
+            pwd=$(grep -m1 "^站点库 ${dbn} 密码: " "$work/credentials.bak" | sed 's/^站点库 .* 密码: //')
+            [[ -n "$usr" && -n "$pwd" ]] || continue
+            _valid_db_name "$dbn" || { warn "跳过非法库名: $dbn"; continue; }
+            printf '%s\n' \
+                "CREATE USER IF NOT EXISTS '${usr}'@'%' IDENTIFIED BY '${pwd}';" \
+                "ALTER USER '${usr}'@'%' IDENTIFIED BY '${pwd}';" \
+                "GRANT ALL PRIVILEGES ON \`${dbn}\`.* TO '${usr}'@'%';" \
+                "FLUSH PRIVILEGES;" \
+                | _mysql_root_exec 2>/dev/null \
+                && echo -e "    ${GREEN}${ICON_OK}${NC} ${usr} -> ${dbn}" \
+                || warn "重建用户失败: ${usr}"
+            # 把该站点库账号合并进当前 .credentials (幂等)
+            if [[ -f "$CREDENTIALS_FILE" ]]; then
+                sed -i "/^站点库 ${dbn} /d" "$CREDENTIALS_FILE" 2>/dev/null || true
+                { echo "站点库 ${dbn} 用户: ${usr}"; echo "站点库 ${dbn} 密码: ${pwd}"; } >> "$CREDENTIALS_FILE"
+            fi
+        done < <(grep '^站点库 .* 用户: ' "$work/credentials.bak")
+    fi
+
+    # 4) 重载 nginx (新站点配置生效)。证书路径不变 (都挂在 certbot/conf)。
+    cd "$PROJECT_DIR" || error "无法进入项目目录"
+    info "校验并重载 nginx..."
+    if docker compose exec -T nginx nginx -t >/dev/null 2>&1; then
+        docker compose exec -T nginx nginx -s reload >/dev/null 2>&1 || docker compose restart nginx
+        log "nginx 已重载"
+    else
+        warn "nginx 配置校验未通过，请手动检查 (站点配置可能引用了本机不存在的证书域名):"
+        docker compose exec -T nginx nginx -t 2>&1 | tail -8 || true
+    fi
+
+    echo ""
+    log "导入完成！"
+    echo -e "  ${DIM}已恢复: 网站文件 / 证书 / 站点配置 / 业务库 / 站点库用户${NC}"
+    echo -e "  ${DIM}当前环境 root 密码未改动。建议运行 $0 --health 检查。${NC}"
+}
+
 cmd_uninstall() {
     [[ $EUID -ne 0 ]] && error "请使用 root 或 sudo 运行"
     step "${ICON_WARN} 卸载确认"
@@ -5782,6 +6800,7 @@ cmd_uninstall() {
     local temp_cron=$(mktemp)
     crontab -l 2>/dev/null | grep -v "$PROJECT_DIR/backup_task.sh" | grep -v "$PROJECT_DIR/renew-cert.sh" \
         | grep -v "$PROJECT_DIR/log_rotate.sh" | grep -v "$PROJECT_DIR/geoip_update.sh" \
+        | grep -v "$PROJECT_DIR/monitor.sh" \
         | grep -v "$PROJECT_DIR/f2b_bridge.sh" > "$temp_cron" 2>/dev/null || true
     crontab "$temp_cron" 2>/dev/null || true
     rm -f "$temp_cron"
@@ -6012,7 +7031,32 @@ cmd_cleanup() {
 cmd_renew() {
     step "${ICON_LOCK} 续期 SSL 证书"
     cd "$PROJECT_DIR" 2>/dev/null || error "项目目录不存在"
-    
+    load_existing_env
+
+    # 阿里云/DNSPod 通配符证书走 manual DNS，无法用插件非交互续期，
+    # 必须以交互方式重跑并人工添加 TXT 记录，否则这里会直接失败
+    if [[ "$CERT_TYPE" == "wildcard" && ( "$DNS_PROVIDER" == "aliyun" || "$DNS_PROVIDER" == "dnspod" ) ]]; then
+        warn "通配符证书使用 ${DNS_PROVIDER} 手动 DNS 验证，需交互式续期"
+        info "将重新申请证书，请按提示在 DNS 控制台添加 TXT 记录..."
+        local wildcard_domain="*.$DOMAIN"
+        set -f
+        if docker run -it --rm -v "$PROJECT_DIR/certbot/conf:/etc/letsencrypt" \
+                certbot/certbot certonly --manual --preferred-challenges dns \
+                -d "$DOMAIN" -d "$wildcard_domain" --email "admin@$DOMAIN" --agree-tos; then
+            set +f
+            if docker compose exec -T nginx nginx -t 2>/dev/null; then
+                docker compose exec -T nginx nginx -s reload
+                log "证书续期完成，Nginx 已重载"
+            else
+                warn "Nginx 配置测试失败，请检查配置文件"
+            fi
+        else
+            set +f
+            warn "证书续期失败，请检查日志"
+        fi
+        return 0
+    fi
+
     info "检查证书续期状态..."
     # 与 renew-cert.sh 一致: 用带 Cloudflare 插件的镜像，通配符证书才能续上
     if docker run --rm -v "$PROJECT_DIR/certbot/conf:/etc/letsencrypt" -v "$PROJECT_DIR/certbot/www:/var/www/certbot" \
@@ -6526,11 +7570,17 @@ main() {
         --setup-cloud-backup)
             cmd_setup_cloud_backup
             ;;
+        --setup-monitor)
+            cmd_setup_monitor
+            ;;
         --info)
             cmd_info
             ;;
         --health)
             cmd_health
+            ;;
+        --check-cron)
+            cmd_check_cron
             ;;
         --add-subdomain)
             cmd_add_subdomain
@@ -6540,6 +7590,12 @@ main() {
             ;;
         --add-proxy)
             cmd_add_proxy
+            ;;
+        --disable-site)
+            cmd_disable_site "${2:-}"
+            ;;
+        --enable-site)
+            cmd_enable_site "${2:-}"
             ;;
         --setup-waf)
             cmd_setup_waf
@@ -6562,8 +7618,36 @@ main() {
         --rebuild-mysql)
             cmd_rebuild_mysql
             ;;
+        --update-images)
+            cmd_update_images
+            ;;
+        --set-rate-limit)
+            cmd_set_rate_limit
+            ;;
+        --redis-cli)
+            shift 2>/dev/null || true
+            cmd_redis_cli "$@"
+            ;;
         --reset-mysql-password|--reset-mysql-pass)
             cmd_reset_mysql_password
+            ;;
+        --add-site-db)
+            cmd_add_site_db "${2:-}"
+            ;;
+        --list-db)
+            cmd_list_db
+            ;;
+        --backup-db)
+            cmd_backup_db "${2:-}"
+            ;;
+        --restore-db)
+            cmd_restore_db "${2:-}" "${3:-}"
+            ;;
+        --export)
+            cmd_export
+            ;;
+        --import)
+            cmd_import "${2:-}"
             ;;
         --reset-f2b-password|--reset-f2b-pass)
             cmd_reset_f2b_password
