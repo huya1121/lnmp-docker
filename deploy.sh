@@ -2,7 +2,7 @@
 set -eo pipefail
 
 # ======================== 版本和配置 ========================
-VERSION="2.13.0"
+VERSION="2.13.1"
 SCRIPT_URL="https://raw.githubusercontent.com/huya1121/lnmp-docker/main/deploy.sh"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${SCRIPT_DIR}/lnmp"
@@ -703,7 +703,9 @@ check_env() {
     # 安装依赖 (兼容不同发行版)
     info "安装必要依赖..."
     if command -v apt-get &>/dev/null; then
-        apt-get update -qq && apt-get install -y -qq curl dnsutils cron ufw < /dev/null
+        # || true: 临时镜像源不可达/锁冲突时不要因 set -e 中断整个安装 (与 yum/dnf 分支一致)
+        { apt-get update -qq && apt-get install -y -qq curl dnsutils cron ufw < /dev/null; } || \
+            warn "依赖安装未完全成功 (apt)，继续; 如后续缺 curl/dig/cron，请手动安装"
     elif command -v yum &>/dev/null; then
         yum install -y -q curl bind-utils cronie firewalld < /dev/null 2>/dev/null || true
     elif command -v dnf &>/dev/null; then
@@ -1003,6 +1005,10 @@ select_nginx_type() {
 
 ask_phpmyadmin() {
     echo ""
+    echo -e "  ${YELLOW}${ICON_WARN} phpMyAdmin 会监听 ${BOLD}8080 端口的明文 HTTP${NC}${YELLOW} 且对全网开放${NC}"
+    echo -e "  ${DIM}任何人访问 http://服务器IP:8080 都能看到数据库登录页 (数据库管理界面暴露在公网)。${NC}"
+    echo -e "  ${DIM}建议: 仅临时需要时装，用完用 --rebuild-* 或改 compose 关掉; 或用云安全组限制 8080 仅你的 IP;${NC}"
+    echo -e "  ${DIM}      日常管理数据库优先用命令行 (见 --help 的数据库指南) 或 SSH 隧道转发。${NC}"
     printf "${GREEN}  是否安装 phpMyAdmin? [y/N]: ${NC}"
     IFS= read -r pma_choice || pma_choice=""
     if [[ "$pma_choice" =~ ^[Yy]$ ]]; then
@@ -2117,8 +2123,14 @@ setup_nginx_final() {
     # Ensure directory exists
     mkdir -p "$nginx_conf_dir"
 
-    # 主域名配置
-    cat > "$nginx_conf_dir/0${config_index}-${DOMAIN}.conf" << EOFMAIN
+    # 主域名配置。已存在则不覆盖 —— --cert 重签/重复运行时保护用户手改过的 server 块
+    # (证书路径不随类型变化，重签无需重写配置)。真要用新模板重置，先删对应 .conf 再跑。
+    local main_conf="$nginx_conf_dir/0${config_index}-${DOMAIN}.conf"
+    if [[ -f "$main_conf" ]]; then
+        info "主域名配置已存在，保留不覆盖: $(basename "$main_conf")"
+        config_index=$((config_index + 1))
+    else
+    cat > "$main_conf" << EOFMAIN
 server {
     listen 443 ssl;
     # HTTP/3 (QUIC, UDP 443)。reuseport 全局只能有一处，放在主域名这唯一必然存在的 server 块
@@ -2161,13 +2173,21 @@ ${waf_include}
 }
 EOFMAIN
     config_index=$((config_index + 1))
+    fi
 
     # 子域名配置
     for sub in "${SUBDOMAINS[@]}"; do
         local sub_dir="$PROJECT_DIR/volumes/php/www/${sub}.${DOMAIN}"
         mkdir -p "$sub_dir"
-        
-        cat > "$nginx_conf_dir/0${config_index}-${sub}.conf" << EOFSUB
+
+        # 已存在则不覆盖 (同主域名理由: 保护手改过的子域名 server 块)
+        local sub_conf="$nginx_conf_dir/0${config_index}-${sub}.conf"
+        if [[ -f "$sub_conf" ]]; then
+            info "子域名配置已存在，保留不覆盖: $(basename "$sub_conf")"
+            config_index=$((config_index + 1))
+            continue
+        fi
+        cat > "$sub_conf" << EOFSUB
 server {
     listen 443 ssl;
     listen 443 quic;
@@ -2641,49 +2661,80 @@ svc_state() {
     else echo down; fi
 }
 
-# ---- 1. 容器状态 (含自愈: 宕机自动 up -d 重启) ----
+# ---- 1. 容器状态 (含自愈: 宕机自动重启全部相关容器) ----
+# 先探测所有容器并分类: up 清零计数、starting 跳过、down 收集起来统一自愈。
+# heal_<svc> 作"已放弃"标记 (0=可自愈, 达 AUTOHEAL_MAX=已放弃只告警，防崩溃循环)。
+down_svcs=()
 for svc in nginx php mysql redis; do
     cur=$(svc_state "$svc")
     prev=$(prev_state "svc_$svc")
     heal_n=$(prev_state "heal_$svc"); heal_n="${heal_n:-0}"
 
-    # starting 不参与翻转/自愈判定: 沿用上一轮已知状态
     if [[ "$cur" == "starting" ]]; then
+        # starting 不参与翻转/自愈判定: 沿用上一轮已知状态
         [[ -n "$prev" ]] && set_state "svc_$svc" "$prev" || set_state "svc_$svc" "up"
         set_state "heal_$svc" "$heal_n"
-        continue
-    fi
-
-    if [[ "$cur" == "down" ]]; then
-        # 自愈: 开关开 且 未达重试上限 → 尝试重启
-        if [[ "$AUTOHEAL" != "0" && "$heal_n" -lt "$AUTOHEAL_MAX" ]]; then
-            add_alert "🔧 容器 ${svc} 异常，正在自动重启 (第 $((heal_n+1))/${AUTOHEAL_MAX} 次)..."
-            docker compose up -d "$svc" >/dev/null 2>&1 || true
-            sleep 5
-            cur=$(svc_state "$svc")
-            if [[ "$cur" == "up" || "$cur" == "starting" ]]; then
-                add_alert "✅ 容器 ${svc} 已自愈"
-                set_state "svc_$svc" "up"; set_state "heal_$svc" 0
-                continue
-            fi
-            # 仍 down: 计数 +1，达上限时告警需人工
-            heal_n=$((heal_n+1)); set_state "heal_$svc" "$heal_n"
-            set_state "svc_$svc" down
-            if [[ "$heal_n" -ge "$AUTOHEAL_MAX" ]]; then
-                add_alert "🚨 容器 ${svc} 自愈失败 ${heal_n} 次，已停手，需人工处理"
-            fi
-            continue
-        fi
-        # 自愈关 或 已达上限: 退回纯告警 (仅状态翻转时推一次)
-        set_state "svc_$svc" down
-        set_state "heal_$svc" "$heal_n"
-        [[ "$prev" == "up" ]] && add_alert "❌ 容器 ${svc} 已停止/不健康"
-    else
-        # up: 清零重试计数
+    elif [[ "$cur" == "up" ]]; then
         set_state "svc_$svc" up; set_state "heal_$svc" 0
         [[ "$prev" == "down" ]] && add_alert "✅ 容器 ${svc} 已恢复"
+    else
+        down_svcs+=("$svc")   # 先收集，下面统一重启全部相关容器
     fi
 done
+
+if [[ ${#down_svcs[@]} -gt 0 ]]; then
+    # 任一 down 服务的计数已达上限 = 之前已放弃过，本轮不再重启，只告警
+    gaveup=0
+    for s in "${down_svcs[@]}"; do
+        n=$(prev_state "heal_$s"); [[ "${n:-0}" -ge "$AUTOHEAL_MAX" ]] && gaveup=1
+    done
+
+    if [[ "$AUTOHEAL" != "0" && "$gaveup" -eq 0 ]]; then
+        add_alert "🔧 检测到容器异常 (${down_svcs[*]})，正在自动重启全部相关服务..."
+        # 本轮内最多 AUTOHEAL_MAX 次重启，每次等待结果、未恢复立即重试 (不干等下次 5 分钟 cron)
+        healed=0 att=0
+        while [[ "$att" -lt "$AUTOHEAL_MAX" ]]; do
+            att=$((att+1))
+            # up -d 拉起已停止/缺失的容器及其依赖; restart 强制重启"在运行但 unhealthy"
+            # 的容器 (up -d 对这类不动作)。两步合起来覆盖"停止"和"不健康"两种故障。
+            docker compose up -d >/dev/null 2>&1 || true
+            docker compose restart "${down_svcs[@]}" >/dev/null 2>&1 || true
+            # 等待结果: 轮询至所有 down 服务恢复运行 (up/starting) 或 ~20s 超时
+            w=0 stilldown=1
+            while [[ "$w" -lt 20 ]]; do
+                sleep 4; w=$((w+4))
+                stilldown=0
+                for s in "${down_svcs[@]}"; do
+                    [[ "$(svc_state "$s")" == "down" ]] && { stilldown=1; break; }
+                done
+                [[ "$stilldown" -eq 0 ]] && break
+            done
+            [[ "$stilldown" -eq 0 ]] && { healed=1; break; }
+        done
+        if [[ "$healed" -eq 1 ]]; then
+            add_alert "✅ 服务已自愈 (重启 ${att} 次后恢复): ${down_svcs[*]}"
+            for s in "${down_svcs[@]}"; do set_state "svc_$s" up; set_state "heal_$s" 0; done
+        else
+            # 本轮 AUTOHEAL_MAX 次重启仍有服务未恢复: 标记放弃，之后只告警不再反复重启
+            still=()
+            for s in "${down_svcs[@]}"; do
+                if [[ "$(svc_state "$s")" == "down" ]]; then
+                    set_state "svc_$s" down; set_state "heal_$s" "$AUTOHEAL_MAX"; still+=("$s")
+                else
+                    set_state "svc_$s" up; set_state "heal_$s" 0
+                fi
+            done
+            add_alert "🚨 自动重启 ${AUTOHEAL_MAX} 次仍未恢复，已停手需人工: ${still[*]}"
+        fi
+    else
+        # 自愈关 或 已放弃: 退回纯告警 (仅状态翻转时推一次)
+        for s in "${down_svcs[@]}"; do
+            prev=$(prev_state "svc_$s"); n=$(prev_state "heal_$s")
+            set_state "svc_$s" down; set_state "heal_$s" "${n:-0}"
+            [[ "$prev" == "up" ]] && add_alert "❌ 容器 ${s} 已停止/不健康"
+        done
+    fi
+fi
 
 # ---- 2. 证书到期 (含自愈: 快到期自动跑 renew-cert.sh) ----
 cert_days_left() {
@@ -3103,6 +3154,10 @@ do_backup_now() {
     fi
     bash "$BACKUP_SCRIPT"
     log "备份完成，文件保存在 $BACKUP_DIR"
+    echo -e "  ${DIM}本地备份与服务器同生共死 (服务器没了备份也没了)。${NC}"
+    if [[ ! -f "$PROJECT_DIR/.rclone-backup.env" ]]; then
+        echo -e "  ${DIM}想加一层异地副本? 运行 ${CYAN}$0 --setup-cloud-backup${NC}${DIM} 把每日备份推送到云盘。${NC}"
+    fi
 }
 
 # 配置"备份到云盘": 用一次性 Docker 容器 (rclone/rclone 或用户自定义镜像) 把本地备份
@@ -3643,7 +3698,14 @@ ptmp() { mktemp "$PRIV_DIR/tmp.XXXXXX"; }
 
 # 合法 IP 校验 (IPv4 或含冒号的 IPv6)，拒绝一切其它字符
 is_valid_ip() {
-    [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && return 0
+    # IPv4: 四段且每段 0-255 (regex 只保证 1-3 位，还需查范围，否则 999.1.1.1 会过)
+    if [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        local o
+        for o in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+            (( 10#$o <= 255 )) || return 1
+        done
+        return 0
+    fi
     [[ "$1" =~ ^[0-9a-fA-F:]+$ && "$1" == *:* ]] && return 0
     return 1
 }
@@ -5171,7 +5233,9 @@ cmd_stop() {
     step "${ICON_WARN} 停止服务"
     cd "$PROJECT_DIR" 2>/dev/null || error "项目目录不存在"
     docker compose down
-    log "服务已停止"
+    log "服务已停止 (容器已移除)"
+    echo -e "  ${DIM}数据库数据 / 证书 / 网站文件都在 (保存在 volumes/、certbot/ 卷里)，未删除。${NC}"
+    echo -e "  ${DIM}重新启动: ${CYAN}$0 --restart${NC}${DIM} 或 ${CYAN}docker compose up -d${NC}${DIM}。真正删数据的只有 --uninstall。${NC}"
 }
 
 cmd_logs() {
@@ -5401,13 +5465,15 @@ ${waf_include}
 }
 EOFNEWSUB
 
-    # 创建欢迎页
+    # 创建欢迎页 (仅当站点目录还没有首页时，避免覆盖用户已上传的网站；与 setup_nginx_final 一致)
+    if [[ ! -e "$sub_dir/index.html" && ! -e "$sub_dir/index.php" ]]; then
     cat > "$sub_dir/index.html" << EOFHTML
 <!DOCTYPE html>
 <html><head><meta charset="UTF-8"><title>${new_sub}.${DOMAIN}</title>
 <style>body{font-family:system-ui;display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:white;text-align:center}</style>
 </head><body><div><h1>🚀 ${new_sub}.${DOMAIN}</h1><p>New subdomain ready!</p></div></body></html>
 EOFHTML
+    fi
 
     # 重载 Nginx: 先测试配置，失败则回滚新增的配置文件，避免坏配置留在盘上
     cd "$PROJECT_DIR"
@@ -6416,11 +6482,29 @@ _mysql_ensure_up() {
     fi
 }
 
-# 以 root 跑一段 SQL (从 stdin)。自动 mariadb/mysql 回退；密码走 MYSQL_PWD 不进 ps。
-# 用法: echo "SQL;" | _mysql_root_exec [附加库参数]
+# 探测容器内的 mysql 客户端 (mariadb 优先，回退 mysql)。只探测一次，结果缓存。
+# 关键: 消费 stdin 的 SQL 不能用 "mariadb ... || mysql ..." 回退 —— MariaDB 镜像里两个
+# 命令都存在 (mysql 是 mariadb 的符号链接)，第一个读完 stdin 后出错退出，第二个在已到 EOF
+# 的 stdin 上重跑会读不到任何内容、却返回 0，导致"导入失败被当成成功"。固定用一个客户端。
+_MYSQL_CLIENT=""
+_mysql_client() {
+    if [[ -z "$_MYSQL_CLIENT" ]]; then
+        local ct="${PROJECT_NAME:-lnmp}_mysql"
+        if docker exec "$ct" sh -c 'command -v mariadb' >/dev/null 2>&1; then
+            _MYSQL_CLIENT="mariadb"
+        else
+            _MYSQL_CLIENT="mysql"
+        fi
+    fi
+    echo "$_MYSQL_CLIENT"
+}
+
+# 以 root 跑一段 SQL (从 stdin)。固定用探测到的单个客户端 (不做消费 stdin 的回退)；
+# 密码走 MYSQL_PWD 不进 ps。用法: echo "SQL;" | _mysql_root_exec [附加库参数]
 _mysql_root_exec() {
+    local cli; cli=$(_mysql_client)
     MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
-        sh -c "mariadb -uroot \"\$@\" 2>/dev/null || mysql -uroot \"\$@\"" _ "$@"
+        "$cli" -uroot "$@"
 }
 
 # 探测容器内可用的 dump 命令 (mariadb-dump 优先，回退 mysqldump)
@@ -6561,6 +6645,8 @@ cmd_restore_db() {
         printf "${GREEN}  SQL 文件路径 (.sql 或 .sql.gz): ${NC}"; IFS= read -r file || file=""
     fi
     [[ -f "$file" ]] || error "文件不存在: $file"
+    # 转绝对路径: _mysql_ensure_up 已 cd 到 $PROJECT_DIR，下面以相对路径重定向会找不到文件
+    file="$(cd "$(dirname "$file")" && pwd)/$(basename "$file")" || error "无法解析文件路径: $file"
 
     echo ""
     echo -e "  ${YELLOW}${ICON_WARN} 将把 ${BOLD}$file${NC}${YELLOW} 导入数据库 ${BOLD}$dbname${NC}"
@@ -6578,13 +6664,14 @@ cmd_restore_db() {
 
     info "导入中..."
     # -T 关键: 重定向文件进容器。.gz 先 gunzip 管道解压。
-    local ok=0
+    # 固定单客户端 (不用 mariadb||mysql 回退，见 _mysql_client 说明)，否则导入失败会被误判成功。
+    local ok=0 cli; cli=$(_mysql_client)
     if [[ "$file" == *.gz ]]; then
         gunzip -c "$file" | MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
-            sh -c "mariadb -uroot '$dbname' 2>/dev/null || mysql -uroot '$dbname'" && ok=1
+            "$cli" -uroot "$dbname" && ok=1
     else
         MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
-            sh -c "mariadb -uroot '$dbname' 2>/dev/null || mysql -uroot '$dbname'" < "$file" && ok=1
+            "$cli" -uroot "$dbname" < "$file" && ok=1
     fi
     [[ $ok -eq 1 ]] || error "导入失败，请检查: docker compose logs mysql"
     log "恢复完成: $file -> $dbname"
@@ -6647,10 +6734,19 @@ cmd_export() {
     fi
 
     local archive="$BACKUP_DIR/lnmp-export_${ts}.tar.gz"
-    # 两个来源: work/ (dump+配置, 放归档根) 与 PROJECT_DIR 下的相对路径 (原样保留层级)
-    if ! tar -czf "$archive" -C "$work" . -C "$PROJECT_DIR" "${rel_paths[@]}" 2>/dev/null; then
-        error "打包失败"
+    # 两个来源: work/ (dump+配置, 放归档根) 与 PROJECT_DIR 下的相对路径 (原样保留层级)。
+    # tar 退出码: 0=成功, 1=仅警告 (如网站运行时文件被改/消失 "file changed as we read it",
+    # 证书目录的符号链接等——归档仍可用), 2+=致命错误。只在 >=2 时判失败，并打印真实原因。
+    local tar_err rc=0
+    tar_err=$(tar -czf "$archive" -C "$work" . -C "$PROJECT_DIR" "${rel_paths[@]}" 2>&1) || rc=$?
+    if [[ $rc -ge 2 ]]; then
+        warn "tar 报错:"
+        printf '%s\n' "$tar_err" | head -8 | sed 's/^/    /'
+        error "打包失败 (以上为 tar 输出)"
+    elif [[ $rc -eq 1 ]]; then
+        warn "打包时有文件在读取中发生变化 (网站运行中属正常)，归档已生成"
     fi
+    [[ -s "$archive" ]] || error "打包失败: 归档文件为空或未生成"
     chmod 600 "$archive"
 
     echo ""
@@ -6658,20 +6754,259 @@ cmd_export() {
     echo -e "  ${DIM}归档含: 业务库 / 网站文件 / 证书 / 站点配置 / .env / .credentials${NC}"
     echo -e "  ${DIM}不含 mysql 系统库 (账号表)，避免覆盖新环境 root 密码。${NC}"
     echo ""
-    echo -e "  ${BOLD}迁移到新机:${NC}"
-    echo -e "    ${DIM}1. 在新机先完成一次全新安装 (./deploy.sh)，域名可先用同一个${NC}"
-    echo -e "    ${DIM}2. 把归档拷到新机的 ${CYAN}backups/${NC}${DIM} 或任意路径${NC}"
-    echo -e "    ${DIM}3. 运行: ${CYAN}./deploy.sh --import $archive${NC}"
+    echo -e "  ${YELLOW}${ICON_WARN} 归档含明文密钥${NC} ${DIM}(数据库/Redis 密码、各站点账号，Cloudflare 证书还含 API token)。${NC}"
+    echo -e "  ${DIM}已设 600 权限。传输请用加密通道 (scp/rsync over ssh)，别传公共网盘/聊天工具; 用完及时删。${NC}"
+    echo ""
+    echo -e "  ${BOLD}迁移到新机 (干净机器即可，无需先手动安装):${NC}"
+    echo -e "    ${DIM}1. 用 scp 把归档拷到新机任意路径${NC}"
+    echo -e "    ${DIM}2. 运行: ${CYAN}./deploy.sh --import $archive${NC}${DIM} —— 未装会自动裸机重建整个环境${NC}"
 }
 
-# --import <archive>: 把 --export 的归档恢复到当前 (已安装的) 环境。
-# 恢复 www/证书/站点配置 + 导入业务库 + 按 .credentials 重建站点用户 (用当前环境 root，
-# 绝不改 root 密码)。
+# 解包归档到临时目录 $1，校验含 env.bak。gzip/tar 真实错误打印出来，不笼统吞掉。
+_import_unpack() {
+    local archive="$1" work="$2"
+    info "解包归档..."
+    local unpack_err rc=0
+    if ! gzip -t "$archive" 2>/dev/null; then
+        # 可能是未压缩的 tar (误传)，尝试当普通 tar 解
+        unpack_err=$(tar -xf "$archive" -C "$work" 2>&1) || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            warn "归档不是有效的 gzip，且按普通 tar 解包也失败:"
+            printf '%s\n' "$unpack_err" | head -6 | sed 's/^/    /'
+            error "解包失败。请确认文件完整 (重新从旧机拷贝)，且是 --export 生成的 lnmp-export_*.tar.gz"
+        fi
+    else
+        unpack_err=$(tar -xzf "$archive" -C "$work" 2>&1) || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            warn "tar 解包报错:"
+            printf '%s\n' "$unpack_err" | head -6 | sed 's/^/    /'
+            error "解包失败 (以上为 tar 输出)。常见: 传输损坏、磁盘空间不足、非 --export 归档"
+        fi
+    fi
+    [[ -f "$work/env.bak" ]] || error "归档缺少 env.bak，可能不是 --export 生成的归档"
+}
+
+# 把归档 $1 里的网站文件/证书/站点配置 cp 覆盖到 $PROJECT_DIR (存在才覆盖)。
+_import_restore_files() {
+    local work="$1"
+    info "恢复网站文件、证书与站点配置..."
+    [[ -d "$work/volumes/php/www" ]] && { mkdir -p "$PROJECT_DIR/volumes/php"; cp -a "$work/volumes/php/www/." "$PROJECT_DIR/volumes/php/www/"; }
+    [[ -d "$work/certbot/conf" ]] && { mkdir -p "$PROJECT_DIR/certbot"; cp -a "$work/certbot/conf/." "$PROJECT_DIR/certbot/conf/"; }
+    if [[ -d "$work/volumes/nginx/config/nginx/site-confs" ]]; then
+        mkdir -p "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
+        cp -a "$work/volumes/nginx/config/nginx/site-confs/." "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs/"
+    fi
+    if [[ -d "$work/volumes/nginx/conf.d" ]]; then
+        mkdir -p "$PROJECT_DIR/volumes/nginx/conf.d"
+        cp -a "$work/volumes/nginx/conf.d/." "$PROJECT_DIR/volumes/nginx/conf.d/"
+    fi
+}
+
+# 导入业务库 + 按归档 credentials 重建站点库用户 (用当前环境 root，不改 root 密码)。
+# 前提: mysql 容器在运行、MYSQL_ROOT_PASS 可用 (调用方已 _mysql_ensure_up)。
+_import_db_and_users() {
+    local work="$1"
+    # 导入业务库 (dump 含 CREATE DATABASE / USE，自动建库)。固定单客户端，避免失败被误判成功。
+    if [[ -f "$work/databases.sql" ]]; then
+        info "导入业务数据库..."
+        local cli; cli=$(_mysql_client)
+        MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+            "$cli" -uroot < "$work/databases.sql" \
+            || error "数据库导入失败，请检查: docker compose logs mysql"
+    else
+        info "归档无数据库 dump，跳过数据导入"
+    fi
+
+    # 按归档的 .credentials 重建站点库用户 (不导系统库，所以用户要重建)。
+    [[ -f "$work/credentials.bak" ]] || return 0
+    info "重建站点数据库用户..."
+    local dbn usr pwd line
+    while IFS= read -r line; do
+        dbn=$(sed -n 's/^站点库 \(.*\) 用户: .*/\1/p' <<< "$line")
+        [[ -n "$dbn" ]] || continue
+        usr=$(sed -n 's/^站点库 .* 用户: \(.*\)/\1/p' <<< "$line")
+        pwd=$(grep -m1 "^站点库 ${dbn} 密码: " "$work/credentials.bak" | sed 's/^站点库 .* 密码: //')
+        [[ -n "$usr" && -n "$pwd" ]] || continue
+        _valid_db_name "$dbn" || { warn "跳过非法库名: $dbn"; continue; }
+        printf '%s\n' \
+            "CREATE USER IF NOT EXISTS '${usr}'@'%' IDENTIFIED BY '${pwd}';" \
+            "ALTER USER '${usr}'@'%' IDENTIFIED BY '${pwd}';" \
+            "GRANT ALL PRIVILEGES ON \`${dbn}\`.* TO '${usr}'@'%';" \
+            "FLUSH PRIVILEGES;" \
+            | _mysql_root_exec 2>/dev/null \
+            && echo -e "    ${GREEN}${ICON_OK}${NC} ${usr} -> ${dbn}" \
+            || warn "重建用户失败: ${usr}"
+        # 把该站点库账号合并进当前 .credentials (幂等)
+        if [[ -f "$CREDENTIALS_FILE" ]]; then
+            sed -i "/^站点库 ${dbn} /d" "$CREDENTIALS_FILE" 2>/dev/null || true
+            { echo "站点库 ${dbn} 用户: ${usr}"; echo "站点库 ${dbn} 密码: ${pwd}"; } >> "$CREDENTIALS_FILE"
+        fi
+    done < <(grep '^站点库 .* 用户: ' "$work/credentials.bak")
+}
+
+# 裸机自动重建: 本机还没装 LNMP 时，从归档的 env.bak 恢复全部变量，自动装 Docker、
+# 生成配置、起栈、恢复数据 —— 全程无需手动。证书直接用归档里的 (同域名搬机仍有效)。
+_import_bare_metal() {
+    local archive="$1"
+    [[ $EUID -ne 0 ]] && error "裸机自动重建需 root 权限，请用 root 或 sudo 运行"
+
+    echo ""
+    warn "本机还没有 LNMP 部署，将从归档${BOLD}全自动重建整个环境${NC}"
+    echo -e "  ${DIM}会执行: 安装 Docker → 生成配置 → 构建镜像 → 起栈 → 恢复网站/证书/数据库。${NC}"
+    echo -e "  ${DIM}证书直接用归档里的 (同域名搬机仍有效); 不含 fail2ban/监控/云备份 (可事后按需启用)。${NC}"
+    echo -e "  ${DIM}official Nginx 需现场编译 GeoIP2 模块，首次可能耗时几分钟。${NC}"
+    printf "${YELLOW}  确认全自动重建? [y/N]: ${NC}"
+    local c; IFS= read -r c || c=""
+    [[ "$c" =~ ^[Yy]$ ]] || { info "操作已取消"; return 0; }
+
+    # 先解包到临时目录 (EXIT trap 清理，防残留明文 env/credentials)
+    local work; work=$(mktemp -d "/tmp/lnmp-import.XXXXXX") || error "无法创建临时目录"
+    trap 'rm -rf "$work" 2>/dev/null' RETURN EXIT INT TERM
+    _import_unpack "$archive" "$work"
+
+    # 从归档 env.bak 恢复全部全局变量 (域名/NGINX_TYPE/版本/密码/子域名/限流等)
+    info "从归档载入配置 (env.bak)..."
+    set -a; source "$work/env.bak"; set +a
+    [[ -n "${DOMAIN:-}" ]] || error "env.bak 缺少 DOMAIN，归档不完整"
+    [[ -n "${MYSQL_ROOT_PASS:-}" && -n "${REDIS_PASSWORD:-}" ]] || error "env.bak 缺少数据库/Redis 密码"
+    NGINX_TYPE="${NGINX_TYPE:-official}"
+    INSTALL_PHPMYADMIN="${INSTALL_PHPMYADMIN:-no}"
+    INSTALL_FAIL2BAN="no"   # 裸机重建不自动装 fail2ban
+    # SUBDOMAINS_LIST (标量) 还原成数组，供 setup_* 使用
+    SUBDOMAINS=(); [[ -n "${SUBDOMAINS_LIST:-}" ]] && read -r -a SUBDOMAINS <<< "$SUBDOMAINS_LIST"
+    info "域名: ${DOMAIN} | Nginx: ${NGINX_TYPE} | PHP: ${PHP_VERSION:-?} | DB: ${MARIADB_VERSION:-?}"
+
+    # 环境准备: 装 Docker/依赖、探测机器档位
+    check_env
+    install_docker
+    detect_server_config
+
+    # 生成全套配置 (复用安装期函数，全局已就位，无交互)。跳过 cert 申请与站点/首页生成
+    # (证书、站点配置、网站文件都用归档里的)。
+    setup_directories
+    setup_php_dockerfile
+    setup_php_ini_config
+    setup_mysql_config
+    [[ "$NGINX_TYPE" == "official" ]] && setup_nginx_dockerfile
+    setup_nginx_main_config
+    setup_waf_guard
+    setup_docker_compose          # 写出 docker-compose.yml + 全新 .env (含归档恢复的密码/域名)
+    setup_nginx_initial           # 80 跳转 + /healthz；站点 443 配置由归档恢复
+
+    # 铺归档内容 (证书/站点配置/网站文件)，必须在 up 之前，让 nginx 一起来就能加载
+    _import_restore_files "$work"
+
+    # 清掉旧机留下的 fail2ban 面板 include —— 裸机重建不装 fail2ban，
+    # 而 f2b-panel.inc 不在归档里 (它在 volumes/nginx/ssl 或 config/nginx，--export 不打包)。
+    # 站点配置里残留的 "include .../f2b-panel.inc;" 会指向不存在的文件，让 nginx -t 失败、起不来。
+    # 移除该行即可; 之后用户若跑 --setup-waf，会自动重新注入面板入口。
+    local _site_dir
+    if [[ "$NGINX_TYPE" == "linuxserver" ]]; then
+        _site_dir="$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
+    else
+        _site_dir="$PROJECT_DIR/volumes/nginx/conf.d"
+    fi
+    if [[ -d "$_site_dir" ]] && grep -rlq "f2b-panel.inc" "$_site_dir" 2>/dev/null; then
+        info "清理站点配置中的 fail2ban 面板 include (裸机重建不含 fail2ban)..."
+        local _sf
+        for _sf in "$_site_dir"/*.conf; do
+            [[ -f "$_sf" ]] || continue
+            sed -i '/f2b-panel\.inc/d' "$_sf" 2>/dev/null || true
+        done
+    fi
+
+    # 起栈 (official 需构建 geoip2 镜像)
+    step "${ICON_ROCKET} 构建并启动服务"
+    cd "$PROJECT_DIR" || error "无法进入项目目录"
+    docker compose up -d --build
+
+    # 等 mysql healthy 再导数据
+    info "等待数据库就绪..."
+    local waited=0
+    while [[ $waited -lt 90 ]]; do
+        if MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+            sh -c "mariadb -uroot -e 'SELECT 1' 2>/dev/null || mysql -uroot -e 'SELECT 1' 2>/dev/null" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 3; waited=$((waited+3)); printf "."
+    done
+    echo ""
+    [[ $waited -lt 90 ]] || error "数据库启动超时，请检查: docker compose logs mysql"
+
+    # 导入业务库 + 重建站点用户
+    _import_db_and_users "$work"
+
+    # 装定时任务 (备份/续期/日志轮转)，证书续期脚本到位后交给 cron
+    setup_backup
+    setup_cert_renewal
+    setup_log_rotate
+
+    # 写 .credentials (直接用归档的，含 root/redis/站点库账号)
+    [[ -f "$work/credentials.bak" ]] && { cp -f "$work/credentials.bak" "$CREDENTIALS_FILE"; chmod 600 "$CREDENTIALS_FILE"; }
+
+    # 恢复云备份 + 监控配置 (.rclone-backup.env，归档里存为 rclone-backup.env.bak)。
+    # 云备份: backup_task.sh 运行时读这个文件，恢复后每日备份会自动推云盘，无需额外操作。
+    # 监控: 文件里若有 MONITOR_* 配置，装回 monitor.sh 的 cron，告警/自愈随之接上。
+    local heal_restored=0
+    if [[ -f "$work/rclone-backup.env.bak" ]]; then
+        cp -f "$work/rclone-backup.env.bak" "$PROJECT_DIR/.rclone-backup.env"
+        chmod 600 "$PROJECT_DIR/.rclone-backup.env"
+        info "已恢复云备份/监控配置 (.rclone-backup.env)"
+        if grep -q '^MONITOR_' "$PROJECT_DIR/.rclone-backup.env" 2>/dev/null; then
+            setup_monitor && heal_restored=1
+        fi
+    fi
+
+    # 校验并重载 nginx
+    info "校验 nginx..."
+    if docker compose exec -T nginx nginx -t >/dev/null 2>&1; then
+        docker compose exec -T nginx nginx -s reload >/dev/null 2>&1 || true
+        log "nginx 配置校验通过"
+    else
+        warn "nginx 配置校验未通过，错误如下:"
+        docker compose exec -T nginx nginx -t 2>&1 | tail -8 || true
+    fi
+
+    echo ""
+    echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "${GREEN}  ${ICON_OK} ${BOLD}裸机自动重建完成！${NC}"
+    echo -e "${GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "  ${ICON_GLOBE} 网站: ${CYAN}https://${DOMAIN}${NC}"
+    echo -e "  ${DIM}凭据见 ${CYAN}$CREDENTIALS_FILE${NC}${DIM} (含 root/Redis/各站点库账号)${NC}"
+    echo ""
+    echo -e "  ${GREEN}已自动恢复:${NC} ${DIM}每日本地备份 + 证书续期 + 日志轮转 cron${NC}"
+    if [[ -f "$PROJECT_DIR/.rclone-backup.env" ]]; then
+        echo -e "  ${GREEN}已随归档恢复:${NC} ${DIM}云备份配置 (每日备份会自动推云盘)${NC}${heal_restored:+${DIM} + 监控告警/自愈${NC}}"
+    fi
+    echo ""
+    echo -e "  ${YELLOW}${ICON_WARN} 别忘了:${NC}"
+    echo -e "    ${DIM}• 把域名 DNS 指向本机 IP (否则证书虽有效但访客解析不过来)${NC}"
+    echo -e "    ${DIM}• 放行防火墙/安全组 TCP 80/443 + UDP 443 (HTTP/3)${NC}"
+    echo -e "    ${DIM}• fail2ban+解封面板不随迁移自动装，如需: ${CYAN}$0 --setup-waf${NC}"
+    [[ ! -f "$PROJECT_DIR/.rclone-backup.env" ]] && \
+        echo -e "    ${DIM}• 如需监控告警/云备份: ${CYAN}$0 --setup-monitor${NC}${DIM} / ${CYAN}$0 --setup-cloud-backup${NC}"
+    echo -e "  ${DIM}建议先运行 ${CYAN}$0 --health${NC}${DIM} 检查各服务。${NC}"
+    echo ""
+}
+
+# --import <archive>: 把 --export 的归档恢复到本机。
+# 本机已装 LNMP -> 恢复 www/证书/站点配置 + 导入业务库 + 重建站点用户 (不改 root 密码);
+# 本机未装 -> 自动走裸机重建 (_import_bare_metal): 从归档 env.bak 全自动重建整个环境。
 cmd_import() {
     step "${ICON_FOLDER} 导入整站 (迁移恢复)"
     local archive="$1"
     [[ -n "$archive" ]] || error "用法: $0 --import <归档文件.tar.gz>"
     [[ -f "$archive" ]] || error "归档不存在: $archive"
+    # 转绝对路径: 后面会 cd 到 $PROJECT_DIR，相对路径届时失效 (tar/解包找不到归档)。
+    archive="$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")" || error "无法解析归档路径: $archive"
+
+    # 本机还没装 LNMP -> 裸机全自动重建
+    if [[ ! -f "$PROJECT_DIR/.env" ]]; then
+        _import_bare_metal "$archive"
+        return $?
+    fi
+
+    # 本机已装 -> 恢复到现有环境
     load_existing_env
     _mysql_ensure_up
 
@@ -6686,63 +7021,11 @@ cmd_import() {
     local work; work=$(mktemp -d "/tmp/lnmp-import.XXXXXX") || error "无法创建临时目录"
     # 含 EXIT: error() 用 exit 退出，RETURN trap 不触发，否则残留解包出的明文 .env/.credentials
     trap 'rm -rf "$work" 2>/dev/null' RETURN EXIT INT TERM
-    info "解包归档..."
-    tar -xzf "$archive" -C "$work" 2>/dev/null || error "解包失败 (归档损坏或非本工具导出)"
-    [[ -f "$work/env.bak" ]] || error "归档缺少 env.bak，可能不是 --export 生成的归档"
+    _import_unpack "$archive" "$work"
+    _import_restore_files "$work"
+    _import_db_and_users "$work"
 
-    # 1) 恢复文件: 网站 / 证书 / 站点配置 (存在才覆盖)
-    info "恢复网站文件、证书与站点配置..."
-    [[ -d "$work/volumes/php/www" ]] && { mkdir -p "$PROJECT_DIR/volumes/php"; cp -a "$work/volumes/php/www/." "$PROJECT_DIR/volumes/php/www/"; }
-    [[ -d "$work/certbot/conf" ]] && { mkdir -p "$PROJECT_DIR/certbot"; cp -a "$work/certbot/conf/." "$PROJECT_DIR/certbot/conf/"; }
-    if [[ -d "$work/volumes/nginx/config/nginx/site-confs" ]]; then
-        mkdir -p "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
-        cp -a "$work/volumes/nginx/config/nginx/site-confs/." "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs/"
-    fi
-    if [[ -d "$work/volumes/nginx/conf.d" ]]; then
-        mkdir -p "$PROJECT_DIR/volumes/nginx/conf.d"
-        cp -a "$work/volumes/nginx/conf.d/." "$PROJECT_DIR/volumes/nginx/conf.d/"
-    fi
-
-    # 2) 导入业务库 (dump 含 CREATE DATABASE / USE，自动建库)
-    if [[ -f "$work/databases.sql" ]]; then
-        info "导入业务数据库..."
-        MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
-            sh -c "mariadb -uroot 2>/dev/null || mysql -uroot" < "$work/databases.sql" \
-            || error "数据库导入失败，请检查: docker compose logs mysql"
-    else
-        info "归档无数据库 dump，跳过数据导入"
-    fi
-
-    # 3) 按归档的 .credentials 重建站点库用户 (不导系统库，所以用户要重建)。
-    #    用当前环境 root 执行；账号密码与旧环境一致，迁移来的应用配置无需改。
-    if [[ -f "$work/credentials.bak" ]]; then
-        info "重建站点数据库用户..."
-        local dbn usr pwd line
-        # 从 "站点库 <db> 用户: <user>" 与 "站点库 <db> 密码: <pwd>" 成对解析
-        while IFS= read -r line; do
-            dbn=$(sed -n 's/^站点库 \(.*\) 用户: .*/\1/p' <<< "$line")
-            [[ -n "$dbn" ]] || continue
-            usr=$(sed -n 's/^站点库 .* 用户: \(.*\)/\1/p' <<< "$line")
-            pwd=$(grep -m1 "^站点库 ${dbn} 密码: " "$work/credentials.bak" | sed 's/^站点库 .* 密码: //')
-            [[ -n "$usr" && -n "$pwd" ]] || continue
-            _valid_db_name "$dbn" || { warn "跳过非法库名: $dbn"; continue; }
-            printf '%s\n' \
-                "CREATE USER IF NOT EXISTS '${usr}'@'%' IDENTIFIED BY '${pwd}';" \
-                "ALTER USER '${usr}'@'%' IDENTIFIED BY '${pwd}';" \
-                "GRANT ALL PRIVILEGES ON \`${dbn}\`.* TO '${usr}'@'%';" \
-                "FLUSH PRIVILEGES;" \
-                | _mysql_root_exec 2>/dev/null \
-                && echo -e "    ${GREEN}${ICON_OK}${NC} ${usr} -> ${dbn}" \
-                || warn "重建用户失败: ${usr}"
-            # 把该站点库账号合并进当前 .credentials (幂等)
-            if [[ -f "$CREDENTIALS_FILE" ]]; then
-                sed -i "/^站点库 ${dbn} /d" "$CREDENTIALS_FILE" 2>/dev/null || true
-                { echo "站点库 ${dbn} 用户: ${usr}"; echo "站点库 ${dbn} 密码: ${pwd}"; } >> "$CREDENTIALS_FILE"
-            fi
-        done < <(grep '^站点库 .* 用户: ' "$work/credentials.bak")
-    fi
-
-    # 4) 重载 nginx (新站点配置生效)。证书路径不变 (都挂在 certbot/conf)。
+    # 重载 nginx (新站点配置生效)。证书路径不变 (都挂在 certbot/conf)。
     cd "$PROJECT_DIR" || error "无法进入项目目录"
     info "校验并重载 nginx..."
     if docker compose exec -T nginx nginx -t >/dev/null 2>&1; then
@@ -6781,6 +7064,9 @@ cmd_uninstall() {
     echo -e "    - 网站文件"
     echo -e "    - SSL 证书"
     echo -e "    - 配置文件"
+    echo ""
+    echo -e "  ${GREEN}会保留 (移到上一级目录):${NC} ${DIM}凭据副本 .credentials、backups/ 里的数据库备份; 云盘备份也不动。${NC}"
+    echo -e "  ${DIM}想先留一份完整迁移包再卸载? 可先运行 ${CYAN}$0 --export${NC}${DIM} 把业务库+网站+证书打包带走。${NC}"
     echo ""
     printf "${RED}  确定要继续吗? 输入 'yes' 确认: ${NC}"
     IFS= read -r confirm || confirm=""
@@ -6997,6 +7283,10 @@ cmd_cleanup() {
     echo -e "    - 未使用的网络"
     echo -e "    - 悬空的镜像 (dangling images)"
     echo -e "    - 构建缓存"
+    echo ""
+    echo -e "  ${YELLOW}${ICON_WARN} 注意: 这是${BOLD}全机 Docker 清理${NC}${YELLOW}，不仅限本项目。${NC}"
+    echo -e "  ${DIM}若本机还跑着其它 Docker 项目，它们已停止的容器、未使用网络、悬空镜像也会被清掉${NC}"
+    echo -e "  ${DIM}(运行中的容器和在用镜像不受影响)。只想省空间又不碰别的项目，可跳过本命令。${NC}"
     echo ""
     printf "${YELLOW}  是否继续? [y/N]: ${NC}"
     IFS= read -r cleanup_confirm || cleanup_confirm=""
@@ -7472,7 +7762,7 @@ run_full_install() {
         echo -e "     解封面板:     ${CYAN}https://$DOMAIN/f2b/${NC}  ${DIM}(fail2ban 网页管理，凭据见下)${NC}"
     fi
     if [[ "$INSTALL_PHPMYADMIN" == "yes" ]]; then
-        echo -e "     phpMyAdmin:   ${CYAN}http://$DOMAIN:8080${NC}"
+        echo -e "     phpMyAdmin:   ${CYAN}http://$DOMAIN:8080${NC}  ${YELLOW}${ICON_WARN} 明文HTTP+全网可达，建议用安全组限制 8080 仅你的 IP${NC}"
     fi
     echo ""
     echo -e "  ${ICON_DATABASE} ${BOLD}数据库:${NC}"
@@ -7488,6 +7778,12 @@ run_full_install() {
     else
         echo -e "     Nginx配置: $PROJECT_DIR/volumes/nginx/conf.d/"
     fi
+    echo ""
+    echo -e "  ${ICON_WARN} ${BOLD}温馨提示:${NC}"
+    echo -e "     ${DIM}• HTTP/3 (QUIC) 需放行 ${BOLD}UDP 443${NC}${DIM}: 云安全组/防火墙默认可能只开了 TCP 443,${NC}"
+    echo -e "       ${DIM}没放行 UDP 443 时浏览器会静默回退到 HTTP/2 (功能正常, 只是用不上 H3)。${NC}"
+    echo -e "     ${DIM}• 凭据都在 ${CYAN}$CREDENTIALS_FILE${NC}${DIM} (600 权限), 请妥善备份保存。${NC}"
+    echo -e "     ${DIM}• 数据库数据/证书/网站文件在 volumes/、certbot/ 卷里; --stop/--reconfig/重建镜像都不动它们。${NC}"
     echo ""
     echo -e "  ${ICON_GEAR} ${BOLD}常用命令:${NC}"
     echo -e "     $0 --status    查看状态"
