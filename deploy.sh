@@ -42,7 +42,6 @@ CF_IP_RANGES="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.
 # 构建时自动探测该基础镜像的 nginx 版本并下载对应源码编译，
 # 因此无需在此固定版本号 —— 永远跟随最新 nginx。
 
-# 颜色和样式
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -53,7 +52,6 @@ BOLD='\033[1m'
 DIM='\033[2m'
 NC='\033[0m'
 
-# 图标
 ICON_OK="✓"
 ICON_FAIL="✗"
 ICON_WARN="⚠"
@@ -66,7 +64,6 @@ ICON_DATABASE="🗄"
 ICON_GEAR="⚙"
 ICON_CLOCK="🕐"
 
-# ======================== 工具函数 ========================
 log() { echo -e "${GREEN}[${ICON_OK}]${NC} $1"; }
 warn() { echo -e "${YELLOW}[${ICON_WARN}]${NC} $1"; }
 error() { echo -e "${RED}[${ICON_FAIL}]${NC} $1"; exit 1; }
@@ -102,7 +99,6 @@ _install_cron() {
     rm -f "$temp_cron"
 }
 
-# 进度条函数
 progress_bar() {
     local current=$1 total=$2 width=40
     local percent=$((current * 100 / total))
@@ -114,7 +110,6 @@ progress_bar() {
     printf "]${NC} ${BOLD}%3d%%${NC}" $percent
 }
 
-# 旋转加载动画
 spinner() {
     local pid=$1 msg="${2:-加载中...}"
     local spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
@@ -128,9 +123,6 @@ spinner() {
     printf "\r"
 }
 
-# 密码输入 (已简化，直接在调用处使用 read)
-
-# 生成强密码
 generate_strong_password() {
     local length=${1:-24}
     local result=""
@@ -170,27 +162,22 @@ generate_strong_password() {
     printf '%s' "$result"
 }
 
-# 验证域名格式
 validate_domain() {
     local domain=$1
-    # 检查域名格式是否合法
     if [[ ! "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.[a-zA-Z]{2,}$ ]]; then
         return 1
     fi
     return 0
 }
 
-# 验证子域名格式
 validate_subdomain() {
     local subdomain=$1
-    # 子域名只能包含字母、数字和连字符
     if [[ ! "$subdomain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; then
         return 1
     fi
     return 0
 }
 
-# 获取 MariaDB/MySQL 镜像名称
 get_mariadb_image() {
     if [[ "$MARIADB_VERSION" == mysql:* ]]; then
         echo "${MARIADB_VERSION}"
@@ -199,7 +186,6 @@ get_mariadb_image() {
     fi
 }
 
-# 检查磁盘空间
 check_disk_space() {
     local required_mb=${1:-2000}
     local available_mb=0
@@ -240,33 +226,27 @@ SERVER_MEM_MB=1024
 SERVER_CPU_CORES=1
 SERVER_TIER="medium"
 
-# 检测服务器配置
 detect_server_config() {
     step "${ICON_GEAR} 检测服务器配置"
     
-    # 检测内存 (MB) - cross-platform
     if command -v free &>/dev/null; then
         SERVER_MEM_MB=$(free -m 2>/dev/null | awk '/^Mem:/{print $2}' || echo 1024)
     elif [[ "$(uname)" == "Darwin" ]]; then
-        # macOS: use sysctl
         SERVER_MEM_MB=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 1073741824) / 1024 / 1024 ))
     else
         SERVER_MEM_MB=1024
     fi
-    
-    # 检测 CPU 核心数 - cross-platform
+
     if command -v nproc &>/dev/null; then
         SERVER_CPU_CORES=$(nproc 2>/dev/null || echo 1)
     elif [[ "$(uname)" == "Darwin" ]]; then
-        # macOS: use sysctl
         SERVER_CPU_CORES=$(sysctl -n hw.ncpu 2>/dev/null || echo 1)
     elif [[ -f /proc/cpuinfo ]]; then
         SERVER_CPU_CORES=$(grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)
     else
         SERVER_CPU_CORES=1
     fi
-    
-    # 根据内存确定配置档位
+
     if [[ $SERVER_MEM_MB -lt 1024 ]]; then
         SERVER_TIER="low"
     elif [[ $SERVER_MEM_MB -lt 2048 ]]; then
@@ -284,7 +264,6 @@ detect_server_config() {
     log "服务器配置检测完成"
 }
 
-# 获取 MySQL 优化参数 (根据服务器配置)
 get_mysql_innodb_buffer() {
     case "$SERVER_TIER" in
         low)    echo "64M" ;;
@@ -321,7 +300,6 @@ get_mysql_tmp_table() {
     esac
 }
 
-# 获取 PHP 优化参数
 get_php_memory_limit() {
     case "$SERVER_TIER" in
         low)    echo "64M" ;;
@@ -393,7 +371,6 @@ get_php_pm_max_spare() {
     echo $(( max_children * 7 / 10 ))
 }
 
-# 获取 Nginx 优化参数
 get_nginx_worker_connections() {
     case "$SERVER_TIER" in
         low)    echo "512" ;;
@@ -875,8 +852,6 @@ collect_domain_info() {
         printf "${GREEN}  请输入主域名 (如 example.com): ${NC}"
         IFS= read -r DOMAIN || DOMAIN=""
         [[ -z "$DOMAIN" ]] && error "域名不能为空"
-        
-        # 验证域名格式
         if validate_domain "$DOMAIN"; then
             break
         else
@@ -890,8 +865,6 @@ collect_domain_info() {
         printf "${CYAN}  子域名: ${NC}"
         IFS= read -r sub || sub=""
         [[ -z "$sub" ]] && break
-        
-        # 验证子域名格式
         if validate_subdomain "$sub"; then
             SUBDOMAINS+=("$sub")
             echo -e "    ${GREEN}${ICON_OK}${NC} 已添加: ${sub}.${DOMAIN}"
@@ -1052,12 +1025,10 @@ collect_credentials() {
             ;;
     esac
     
-    # 确保密码已设置
     if [[ -z "$MYSQL_ROOT_PASS" ]]; then
         MYSQL_ROOT_PASS=$(generate_strong_password)
     fi
-    
-    # 生成 Redis 密码
+
     REDIS_PASSWORD=$(generate_strong_password 16)
     echo -e "  ${GREEN}${ICON_OK}${NC} 已生成 Redis 密码"
     
@@ -1067,26 +1038,21 @@ collect_credentials() {
 # ======================== 目录和文件生成 ========================
 setup_directories() {
     step "${ICON_FOLDER} 创建目录结构"
-    
-    # Directory structure depends on nginx type
+
     local dirs=()
-    
     if [[ "$NGINX_TYPE" == "linuxserver" ]]; then
-        # linuxserver/nginx uses /config directory structure
         dirs=(
             "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
             "$PROJECT_DIR/volumes/nginx/config/keys"
         )
     else
-        # Official nginx uses /etc/nginx structure
         dirs=(
             "$PROJECT_DIR/volumes/nginx/conf.d"
             "$PROJECT_DIR/volumes/nginx/ssl"
             "$PROJECT_DIR/docker/nginx"
         )
     fi
-    
-    # Common directories
+
     dirs+=(
         "$PROJECT_DIR/volumes/php/www/$DOMAIN"
         "$PROJECT_DIR/volumes/php/logs"
@@ -1108,8 +1074,7 @@ setup_directories() {
         progress_bar $i $total
     done
     echo ""
-    
-    # 复制脚本到部署目录
+
     local script_name=$(basename "$0")
     if [[ "$SCRIPT_DIR" != "$PROJECT_DIR" ]]; then
         cp "$0" "$PROJECT_DIR/deploy.sh"
@@ -1187,13 +1152,12 @@ EXPOSE 9000
 CMD ["php-fpm"]
 EOFDOCKER
 
-    # 生成 PHP-FPM 配置文件 (使用动态参数)
     local pm_max_children=$(get_php_pm_max_children)
     local pm_start_servers=$(get_php_pm_start_servers)
     local pm_min_spare=$(get_php_pm_min_spare)
     local pm_max_spare=$(get_php_pm_max_spare)
-    
-    # Ensure pm_max_spare >= pm_start_servers (PHP-FPM requirement)
+
+    # PHP-FPM 要求 max_spare >= start_servers
     if [[ $pm_max_spare -lt $pm_start_servers ]]; then
         pm_max_spare=$pm_start_servers
     fi
@@ -1305,7 +1269,6 @@ EOFNGINXDOCKER
 setup_nginx_main_config() {
     step "${ICON_GEAR} 创建 Nginx 主配置 (性能优化)"
     
-    # 获取动态参数
     local worker_connections=$(get_nginx_worker_connections)
     local client_body_buffer=$(get_nginx_client_body_buffer)
 
@@ -1482,8 +1445,7 @@ EOFNGINXTAIL
 _create_official_nginx_config() {
     local worker_connections=$1
     local client_body_buffer=$2
-    
-    # Create main nginx.conf for official nginx
+
     local geoip_load=""
     if [[ "$NGINX_TYPE" == "official" ]]; then
         geoip_load="# GeoIP2 module (compiled with official nginx)
@@ -1605,7 +1567,6 @@ inject_waf_include() {
 setup_mysql_config() {
     step "${ICON_GEAR} 创建 MySQL 优化配置"
     
-    # 获取动态参数
     local innodb_buffer=$(get_mysql_innodb_buffer)
     local max_connections=$(get_mysql_max_connections)
     local table_cache=$(get_mysql_table_cache)
@@ -1661,7 +1622,6 @@ setup_php_ini_config() {
     
     mkdir -p "$PROJECT_DIR/docker/php"
     
-    # 获取动态参数
     local memory_limit=$(get_php_memory_limit)
     local opcache_memory=$(get_php_opcache_memory)
     
@@ -2062,7 +2022,6 @@ EOFENV
 setup_nginx_initial() {
     step "${ICON_GEAR} 配置 Nginx (初始化)"
     
-    # Determine config directory based on NGINX_TYPE
     local nginx_conf_dir
     if [[ "$NGINX_TYPE" == "linuxserver" ]]; then
         nginx_conf_dir="$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
@@ -2070,7 +2029,6 @@ setup_nginx_initial() {
         nginx_conf_dir="$PROJECT_DIR/volumes/nginx/conf.d"
     fi
     
-    # Ensure directory exists
     mkdir -p "$nginx_conf_dir"
     
     # HTTP 重定向配置
@@ -2110,7 +2068,6 @@ setup_nginx_final() {
     local ssl_key="/etc/letsencrypt/live/$DOMAIN/privkey.pem"
     local config_index=1
     
-    # Determine config directory based on NGINX_TYPE
     local nginx_conf_dir waf_include
     if [[ "$NGINX_TYPE" == "linuxserver" ]]; then
         nginx_conf_dir="$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
@@ -2120,7 +2077,6 @@ setup_nginx_final() {
         waf_include="    include /etc/nginx/waf-guard.conf;"
     fi
 
-    # Ensure directory exists
     mkdir -p "$nginx_conf_dir"
 
     # 主域名配置。已存在则不覆盖 —— --cert 重签/重复运行时保护用户手改过的 server 块
@@ -2988,13 +2944,16 @@ fi
 
 # 通过 MYSQL_PWD 环境变量传密码，避免暴露在宿主机进程列表 (ps/docker top)。
 # 「-e MYSQL_PWD」不带值 = 从当前环境继承；写成 -e MYSQL_PWD=xxx 密码会出现在 docker 命令行里
-# 先写 .partial，导出成功且内容完整才改名，避免失败时留下一个看似正常的残缺备份
-DB_OUT="$BACKUP_DIR/db_$DATE.sql"
-if MYSQL_PWD="$MYSQL_ROOT_PASS" docker exec -e MYSQL_PWD "$MYSQL_CT" $DUMP_CMD -uroot --all-databases \
-        --single-transaction --routines --events > "$DB_OUT.partial" 2>"$BACKUP_DIR/.dump_err" \
-   && tail -n 3 "$DB_OUT.partial" | grep -q 'Dump completed'; then
+# dump 直接管道 gzip 压缩 (SQL 文本压缩率极高，600M 常压到 ~80M，大幅减小上传量、降低云盘限流)。
+# 压缩后无法再用 "Dump completed" 尾部标记校验完整性，改用 PIPESTATUS 查 dump 与 gzip 退出码 + gzip -t 验证压缩流完整。
+# 先写 .partial，完整才改名，避免失败时留下一个看似正常的残缺备份。
+DB_OUT="$BACKUP_DIR/db_$DATE.sql.gz"
+MYSQL_PWD="$MYSQL_ROOT_PASS" docker exec -e MYSQL_PWD "$MYSQL_CT" $DUMP_CMD -uroot --all-databases \
+        --single-transaction --routines --events 2>"$BACKUP_DIR/.dump_err" | gzip > "$DB_OUT.partial"
+dump_rc=${PIPESTATUS[0]}; gzip_rc=${PIPESTATUS[1]}
+if [[ "$dump_rc" -eq 0 && "$gzip_rc" -eq 0 ]] && gzip -t "$DB_OUT.partial" 2>/dev/null; then
     mv -f "$DB_OUT.partial" "$DB_OUT"
-    echo "[$(date)] 数据库备份成功: db_$DATE.sql (使用 $DUMP_CMD)"
+    echo "[$(date)] 数据库备份成功: db_$DATE.sql.gz (使用 $DUMP_CMD, gzip 压缩)"
 else
     rm -f "$DB_OUT.partial"
     echo "[$(date)] 数据库备份失败: $(tail -n 2 "$BACKUP_DIR/.dump_err" 2>/dev/null | tr '\n' ' ')"
@@ -3009,10 +2968,10 @@ else
 fi
 
 # 保留最近 BACKUP_RETENTION_DAYS 天的备份 (默认 3 天)。
-# 只清理每日自动备份 (db_<日期>.sql / www_<日期>.tar.gz)，不碰用户手动产物:
-# --export 的 lnmp-export_*.tar.gz、--backup-db 的 sitedb_*.sql 都保留 (否则 3 天后被静默删除)。
+# 只清理每日自动备份 (db_<日期>.sql.gz / www_<日期>.tar.gz)，不碰用户手动产物:
+# --export 的 lnmp-export_*.tar.gz、--backup-db 的 sitedb_*.sql.gz 都保留 (否则 3 天后被静默删除)。
 RETENTION=${BACKUP_RETENTION_DAYS:-3}
-find "$BACKUP_DIR" -maxdepth 1 -name "db_*.sql" -mtime +$RETENTION -delete 2>/dev/null || true
+find "$BACKUP_DIR" -maxdepth 1 -name "db_*.sql.gz" -mtime +$RETENTION -delete 2>/dev/null || true
 find "$BACKUP_DIR" -maxdepth 1 -name "www_*.tar.gz" -mtime +$RETENTION -delete 2>/dev/null || true
 
 # ---- 推送到云盘 (rclone copy 走一次性 Docker 容器，可选) ----
@@ -3027,6 +2986,9 @@ if [[ -f "$SCRIPT_DIR/.rclone-backup.env" ]]; then
     if [[ -n "${RCLONE_REMOTE:-}" && -n "${RCLONE_CONFIG_DIR:-}" ]] && command -v docker >/dev/null 2>&1; then
         RCLONE_IMAGE="${RCLONE_IMAGE:-rclone/rclone}"
         RCLONE_CONFIG_FILE="${RCLONE_CONFIG_FILE:-/config/rclone.conf}"
+        # 上传提速参数: 多文件并发 (--transfers) + 校验并发 (--checkers) + 大分块减少 API 调用
+        # (--drive-chunk-size, 对 Google Drive 尤其有效, 对其它 remote 无害被忽略)。
+        RCLONE_UP_FLAGS=(--transfers=4 --checkers=8 --drive-chunk-size=64M --fast-list)
         # 一次性容器: 只读挂载用户的 rclone 配置目录和本地 backups 目录
         rclone_run() {
             docker run --rm \
@@ -3067,19 +3029,35 @@ if [[ -f "$SCRIPT_DIR/.rclone-backup.env" ]]; then
         # 累积本次云端结果 (用字面 \n 分行)；host 与时间作抬头
         tg_host=$(hostname 2>/dev/null || echo server)
         tg_msg="🗄 LNMP 云端备份 [${tg_host}]\n$(date '+%F %H:%M')\n目标: ${RCLONE_REMOTE}\n"
-        # 只推送本次刚生成且完整的文件 (带 $DATE 时间戳)；上一步失败未生成的文件被跳过
+        # 只推送本次刚生成且完整的文件 (带 $DATE 时间戳)；上一步失败未生成的文件被跳过。
+        # 一次容器传完本次所有文件 (不再每文件一个 docker run)：收集文件名用 --include 批量 copy，
+        # 配合 RCLONE_UP_FLAGS 并发上传。传完再用 lsf 逐个确认云端是否存在，据此记录成功/失败。
         pushed=0
+        up_files=()
         for f in "$DB_OUT" "$BACKUP_DIR/www_$DATE.tar.gz"; do
-            [[ -f "$f" ]] || continue
-            fsize=$(du -h "$f" 2>/dev/null | cut -f1); fsize="${fsize:-?}"
-            if rclone_run copy "/data/$(basename "$f")" "$RCLONE_REMOTE/" --no-traverse 2>>"$BACKUP_LOG"; then
-                echo "[$(date)] 已推送到云盘: $(basename "$f")"; pushed=1
-                tg_msg="${tg_msg}✅ 上传 $(basename "$f") (${fsize})\n"
-            else
-                echo "[$(date)] 云盘推送失败: $(basename "$f")"
-                tg_msg="${tg_msg}❌ 上传失败 $(basename "$f")\n"
-            fi
+            [[ -f "$f" ]] && up_files+=("$(basename "$f")")
         done
+        if [[ ${#up_files[@]} -gt 0 ]]; then
+            inc_flags=()
+            for bn in "${up_files[@]}"; do inc_flags+=(--include "$bn"); done
+            # 一次 copy /data (backups 目录) 下本次的文件到云端；--no-traverse 避免列全远端
+            rclone_run copy /data "$RCLONE_REMOTE/" "${inc_flags[@]}" --no-traverse \
+                "${RCLONE_UP_FLAGS[@]}" 2>>"$BACKUP_LOG" || true
+            # 传完列一次远端文件清单，逐个核对本次文件是否到位
+            remote_ls=$(rclone_run_remote lsf "$RCLONE_REMOTE/" 2>>"$BACKUP_LOG") || remote_ls=""
+            for f in "$DB_OUT" "$BACKUP_DIR/www_$DATE.tar.gz"; do
+                [[ -f "$f" ]] || continue
+                bn=$(basename "$f")
+                fsize=$(du -h "$f" 2>/dev/null | cut -f1); fsize="${fsize:-?}"
+                if grep -qxF "$bn" <<< "$remote_ls"; then
+                    echo "[$(date)] 已推送到云盘: $bn"; pushed=1
+                    tg_msg="${tg_msg}✅ 上传 $bn (${fsize})\n"
+                else
+                    echo "[$(date)] 云盘推送失败: $bn"
+                    tg_msg="${tg_msg}❌ 上传失败 $bn\n"
+                fi
+            done
+        fi
         # 先传新再删旧: 只有本次至少成功推送一个文件，才清理云端旧备份 ——
         # 这样任意时刻云端至少有一份完整备份，坏备份/半截传输也不会覆盖掉好备份。
         # 云端保留策略由 .rclone-backup.env 控制，独立于本地 BACKUP_RETENTION_DAYS：
@@ -5171,7 +5149,7 @@ $0 --reset-mysql-password
 \`\`\`
 
 ## 迁移到新环境 / 从全库备份恢复 (重要)
-> ⚠️ 全库备份 (\`--all-databases\`, 即自动备份 \`db_*.sql\`) 包含 \`mysql\` 系统库, 账号权限表 \`user\` 就在其中。整体导入新环境会覆盖新环境的 \`mysql.user\`, 导致 root 密码与 \`.credentials\` 记录不一致、登录失败、健康检查异常。
+> ⚠️ 全库备份 (\`--all-databases\`, 即自动备份 \`db_*.sql.gz\`) 包含 \`mysql\` 系统库, 账号权限表 \`user\` 就在其中。整体导入新环境会覆盖新环境的 \`mysql.user\`, 导致 root 密码与 \`.credentials\` 记录不一致、登录失败、健康检查异常。
 >
 > **推荐做法: 只导业务库, 不碰 \`mysql\` 系统库** (新环境 root 密码保持自身不变, 最稳妥)。
 \`\`\`bash
@@ -5289,8 +5267,7 @@ cmd_health() {
             all_ok=false
         fi
     done
-    
-    # 检查端口
+
     echo ""
     echo -e "  ${BOLD}端口状态:${NC}"
     for port in 80 443; do
@@ -5301,8 +5278,7 @@ cmd_health() {
             all_ok=false
         fi
     done
-    
-    # 检查 SSL 证书
+
     echo ""
     echo -e "  ${BOLD}SSL 证书:${NC}"
     source "$PROJECT_DIR/.env" 2>/dev/null || true
@@ -5328,7 +5304,6 @@ cmd_health() {
         echo -e "  ${YELLOW}${ICON_WARN}${NC} 未找到 SSL 证书"
     fi
     
-    # 磁盘空间
     echo ""
     echo -e "  ${BOLD}磁盘空间:${NC}"
     local disk_usage=$(df -h "$PROJECT_DIR" | awk 'NR==2 {print $5}' | tr -d '%')
@@ -5400,7 +5375,6 @@ cmd_add_subdomain() {
     local sub_dir="$PROJECT_DIR/volumes/php/www/${new_sub}.${DOMAIN}"
     mkdir -p "$sub_dir"
     
-    # Determine config directory based on NGINX_TYPE
     local nginx_conf_dir waf_include
     if [[ "$NGINX_TYPE" == "linuxserver" ]]; then
         nginx_conf_dir="$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
@@ -5880,7 +5854,7 @@ cmd_rebuild_nginx() {
     info "停止 Nginx 容器..."
     docker compose stop nginx
     docker compose rm -f nginx 2>/dev/null || true
-    
+
     case "$NGINX_TYPE" in
         official)
             docker images -q "lnmp-nginx-geoip2:*" 2>/dev/null | xargs -r docker rmi 2>/dev/null || true
@@ -5934,15 +5908,13 @@ cmd_rebuild_php() {
             return 0
             ;;
         1)
-            # 使用当前版本
             ;;
         2)
             echo ""
             echo -e "  ${BOLD}选择 PHP 版本:${NC}"
-            # 空回车/无效输入沿用当前版本 (default_ver=$current_version)，与原行为一致
+            # 空回车/无效输入沿用当前版本 (default_ver=$current_version)
             prompt_php_version "$current_version"
 
-            # 更新 .env 文件中的版本 (cross-platform sed)
             if [[ "$PHP_VERSION" != "$current_version" ]]; then
                 if [[ "$(uname)" == "Darwin" ]]; then
                     sed -i '' "s/^PHP_VERSION=.*/PHP_VERSION=$PHP_VERSION/" "$PROJECT_DIR/.env"
@@ -5970,7 +5942,7 @@ cmd_rebuild_php() {
     
     info "停止 PHP 容器..."
     docker compose stop php
-    
+
     info "删除旧的 PHP 镜像..."
     docker compose rm -f php 2>/dev/null || true
     local old_image=$(docker images -q "lnmp-php:*" 2>/dev/null)
@@ -5993,11 +5965,7 @@ cmd_rebuild_php() {
     if [[ $build_ok -eq 0 ]]; then
         info "启动 PHP 容器..."
         docker compose up -d php
-        
-        # 等待容器启动
         sleep 3
-        
-        # 验证
         if docker compose ps php | grep -q "Up"; then
             log "PHP 镜像构建成功！"
             echo ""
@@ -6053,17 +6021,14 @@ cmd_rebuild_mysql() {
             return 0
             ;;
         1)
-            # 使用当前版本
             ;;
         2)
             echo ""
             echo -e "  ${BOLD}选择数据库版本:${NC}"
-            # 空回车/无效输入沿用当前版本 (default_ver=$current_version)，与原行为一致
+            # 空回车/无效输入沿用当前版本
             prompt_mariadb_version "$current_version"
 
             local new_image=$(get_mariadb_image)
-            
-            # 更新 .env 文件 (cross-platform sed)
             if [[ "$MARIADB_VERSION" != "$current_version" ]]; then
                 if [[ "$(uname)" == "Darwin" ]]; then
                     sed -i '' "s/^MARIADB_VERSION=.*/MARIADB_VERSION=$MARIADB_VERSION/" "$PROJECT_DIR/.env"
@@ -6073,8 +6038,8 @@ cmd_rebuild_mysql() {
                     sed -i "s|^MARIADB_IMAGE=.*|MARIADB_IMAGE=$new_image|" "$PROJECT_DIR/.env"
                 fi
                 log "数据库版本已更新为: $new_image"
-                
-                # 检查是否在 MariaDB 和 MySQL 之间切换
+
+                # MariaDB <-> MySQL 互切数据不兼容，需导出重导
                 if [[ "$current_image" == mysql:* && "$new_image" != mysql:* ]] || \
                    [[ "$current_image" != mysql:* && "$new_image" == mysql:* ]]; then
                     echo ""
@@ -6104,23 +6069,19 @@ cmd_rebuild_mysql() {
     
     info "停止 MySQL 容器..."
     docker compose stop mysql
-    
-    info "删除旧容器..."
     docker compose rm -f mysql 2>/dev/null || true
-    
+
     local new_image=$(get_mariadb_image)
     info "拉取新镜像: $new_image..."
     docker pull "$new_image"
     
     info "启动 MySQL 容器..."
     docker compose up -d mysql
-    
-    # 等待数据库启动 (compatible with both MariaDB and MySQL)
+
     info "等待数据库启动..."
     local max_wait=90
     local waited=0
     while [[ $waited -lt $max_wait ]]; do
-        # Try both mysqladmin and mariadb-admin
         if docker compose exec -T mysql mysqladmin ping -h localhost 2>/dev/null || \
            docker compose exec -T mysql mariadb-admin ping -h localhost 2>/dev/null; then
             break
@@ -6611,15 +6572,17 @@ cmd_backup_db() {
 
     mkdir -p "$BACKUP_DIR"
     local ts; ts=$(date +%Y%m%d_%H%M%S)
-    local out="$BACKUP_DIR/sitedb_${dbname}_${ts}.sql"
+    local out="$BACKUP_DIR/sitedb_${dbname}_${ts}.sql.gz"
     local dump; dump=$(_mysql_dump_cmd)
 
-    info "导出中 (使用 $dump)..."
+    info "导出中 (使用 $dump, gzip 压缩)..."
     umask 077
-    # --single-transaction 不锁表; 先写 .partial, 完整才改名
-    if MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
-        "$dump" -uroot --single-transaction --routines --events "$dbname" > "$out.partial" 2>/dev/null \
-       && tail -n 3 "$out.partial" | grep -q 'Dump completed'; then
+    # --single-transaction 不锁表; dump 直接管道 gzip 压缩, 先写 .partial, 完整才改名。
+    # 压缩后无法用 "Dump completed" 校验, 改查 dump/gzip 退出码 (PIPESTATUS) + gzip -t 验证压缩流完整。
+    MYSQL_PWD="$MYSQL_ROOT_PASS" docker compose exec -T -e MYSQL_PWD mysql \
+        "$dump" -uroot --single-transaction --routines --events "$dbname" 2>/dev/null | gzip > "$out.partial"
+    local dump_rc=${PIPESTATUS[0]} gzip_rc=${PIPESTATUS[1]}
+    if [[ "$dump_rc" -eq 0 && "$gzip_rc" -eq 0 ]] && gzip -t "$out.partial" 2>/dev/null; then
         mv -f "$out.partial" "$out"
         log "备份完成: $out ($(du -h "$out" 2>/dev/null | cut -f1))"
     else
@@ -6689,9 +6652,10 @@ cmd_export() {
     mkdir -p "$BACKUP_DIR"
     local ts; ts=$(date +%Y%m%d_%H%M%S)
     local work; work=$(mktemp -d "$BACKUP_DIR/.export_${ts}.XXXXXX") || error "无法创建临时目录"
-    # 失败/中断时清理临时目录。必须含 EXIT: error() 用 exit 退出，RETURN trap 不会在 exit 时触发，
+    # 失败/中断时清理临时目录。用 EXIT (error() 用 exit 退出会触发它) + INT/TERM，
     # 否则失败会残留一个 0700 临时目录，内含明文 .env/.credentials 与整库 dump。
-    trap 'rm -rf "$work" 2>/dev/null' RETURN EXIT INT TERM
+    # 不用 RETURN: 本函数内调用子函数/source 时 RETURN 会提前触发，把还在用的 $work 删掉。
+    trap 'rm -rf "$work" 2>/dev/null' EXIT INT TERM
     umask 077
 
     # 1) 业务库 dump (所有非系统库，一个文件，含 CREATE DATABASE)
@@ -6787,19 +6751,68 @@ _import_unpack() {
 }
 
 # 把归档 $1 里的网站文件/证书/站点配置 cp 覆盖到 $PROJECT_DIR (存在才覆盖)。
+# 用 5 点版验证可用的扁平直接写法; 每块打印拷贝到的文件数并加 || warn 兜底,
+# 避免个别 cp 非 0 在 set -e 下中断整个恢复、让后续导库/重载全不执行。
+# "恢复了 0 个文件" 或某块报错会直接显示出来, 便于一眼定位是源空/路径没对上还是 cp 真失败。
 _import_restore_files() {
-    local work="$1"
+    local work="$1" s d n
     info "恢复网站文件、证书与站点配置..."
-    [[ -d "$work/volumes/php/www" ]] && { mkdir -p "$PROJECT_DIR/volumes/php"; cp -a "$work/volumes/php/www/." "$PROJECT_DIR/volumes/php/www/"; }
-    [[ -d "$work/certbot/conf" ]] && { mkdir -p "$PROJECT_DIR/certbot"; cp -a "$work/certbot/conf/." "$PROJECT_DIR/certbot/conf/"; }
-    if [[ -d "$work/volumes/nginx/config/nginx/site-confs" ]]; then
-        mkdir -p "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
-        cp -a "$work/volumes/nginx/config/nginx/site-confs/." "$PROJECT_DIR/volumes/nginx/config/nginx/site-confs/"
+    echo -e "    ${DIM}(归档解包目录: $work)${NC}"
+
+    # 网站文件
+    s="$work/volumes/php/www"; d="$PROJECT_DIR/volumes/php/www"
+    if [[ -d "$s" ]]; then
+        n=$(find "$s" -type f 2>/dev/null | wc -l | tr -d ' ')
+        mkdir -p "$d"
+        if cp -a "$s/." "$d/" 2>/tmp/.lnmp_cp_err; then
+            log "  已恢复 网站文件 → volumes/php/www ($n 个文件)"
+        else
+            warn "  恢复网站文件时出错 (继续):"; head -3 /tmp/.lnmp_cp_err | sed 's/^/      /'
+        fi
+    else
+        warn "  归档内无 volumes/php/www，跳过网站文件 (这通常就是恢复后网站为空的原因!)"
     fi
-    if [[ -d "$work/volumes/nginx/conf.d" ]]; then
-        mkdir -p "$PROJECT_DIR/volumes/nginx/conf.d"
-        cp -a "$work/volumes/nginx/conf.d/." "$PROJECT_DIR/volumes/nginx/conf.d/"
+
+    # 证书
+    s="$work/certbot/conf"; d="$PROJECT_DIR/certbot/conf"
+    if [[ -d "$s" ]]; then
+        n=$(find "$s" -type f 2>/dev/null | wc -l | tr -d ' ')
+        mkdir -p "$d"
+        if cp -a "$s/." "$d/" 2>/tmp/.lnmp_cp_err; then
+            log "  已恢复 证书 → certbot/conf ($n 个文件)"
+        else
+            warn "  恢复证书时出错 (继续):"; head -3 /tmp/.lnmp_cp_err | sed 's/^/      /'
+        fi
+    else
+        warn "  归档内无 certbot/conf，跳过证书"
     fi
+
+    # 站点配置 (随 NGINX_TYPE, 两个路径都试: 归档里有哪个就恢复哪个)
+    s="$work/volumes/nginx/config/nginx/site-confs"; d="$PROJECT_DIR/volumes/nginx/config/nginx/site-confs"
+    if [[ -d "$s" ]]; then
+        n=$(find "$s" -type f 2>/dev/null | wc -l | tr -d ' ')
+        mkdir -p "$d"
+        if cp -a "$s/." "$d/" 2>/tmp/.lnmp_cp_err; then
+            log "  已恢复 站点配置(linuxserver) → config/nginx/site-confs ($n 个文件)"
+        else
+            warn "  恢复站点配置(linuxserver)时出错 (继续):"; head -3 /tmp/.lnmp_cp_err | sed 's/^/      /'
+        fi
+    fi
+    s="$work/volumes/nginx/conf.d"; d="$PROJECT_DIR/volumes/nginx/conf.d"
+    if [[ -d "$s" ]]; then
+        n=$(find "$s" -type f 2>/dev/null | wc -l | tr -d ' ')
+        mkdir -p "$d"
+        if cp -a "$s/." "$d/" 2>/tmp/.lnmp_cp_err; then
+            log "  已恢复 站点配置(conf.d) → volumes/nginx/conf.d ($n 个文件)"
+        else
+            warn "  恢复站点配置(conf.d)时出错 (继续):"; head -3 /tmp/.lnmp_cp_err | sed 's/^/      /'
+        fi
+    fi
+    [[ ! -d "$work/volumes/nginx/config/nginx/site-confs" && ! -d "$work/volumes/nginx/conf.d" ]] \
+        && warn "  归档内两种站点配置目录都没有，跳过站点配置"
+
+    rm -f /tmp/.lnmp_cp_err
+    return 0
 }
 
 # 导入业务库 + 按归档 credentials 重建站点库用户 (用当前环境 root，不改 root 密码)。
@@ -6859,9 +6872,12 @@ _import_bare_metal() {
     local c; IFS= read -r c || c=""
     [[ "$c" =~ ^[Yy]$ ]] || { info "操作已取消"; return 0; }
 
-    # 先解包到临时目录 (EXIT trap 清理，防残留明文 env/credentials)
+    # 先解包到临时目录 (EXIT trap 清理，防残留明文 env/credentials)。
+    # 绝不能带 RETURN: 本函数随后要 source env.bak、调用十几个子函数，
+    # source/子函数返回都会触发 RETURN trap 把 $work 删掉，导致解包出的
+    # volumes/certbot 在恢复前就没了 (只剩已 source 进内存的 env.bak)。
     local work; work=$(mktemp -d "/tmp/lnmp-import.XXXXXX") || error "无法创建临时目录"
-    trap 'rm -rf "$work" 2>/dev/null' RETURN EXIT INT TERM
+    trap 'rm -rf "$work" 2>/dev/null' EXIT INT TERM
     _import_unpack "$archive" "$work"
 
     # 从归档 env.bak 恢复全部全局变量 (域名/NGINX_TYPE/版本/密码/子域名/限流等)
@@ -7019,8 +7035,10 @@ cmd_import() {
     [[ "$c" =~ ^[Yy]$ ]] || { info "操作已取消"; return 0; }
 
     local work; work=$(mktemp -d "/tmp/lnmp-import.XXXXXX") || error "无法创建临时目录"
-    # 含 EXIT: error() 用 exit 退出，RETURN trap 不触发，否则残留解包出的明文 .env/.credentials
-    trap 'rm -rf "$work" 2>/dev/null' RETURN EXIT INT TERM
+    # 只用 EXIT/INT/TERM 清理 (error() 用 exit 退出会触发 EXIT)。绝不带 RETURN:
+    # 下面调用 _import_restore_files / _import_db_and_users 等子函数，其返回会触发
+    # RETURN trap 删掉 $work，使恢复中途丢失解包内容 (裸机分支曾因此丢 volumes/certbot)。
+    trap 'rm -rf "$work" 2>/dev/null' EXIT INT TERM
     _import_unpack "$archive" "$work"
     _import_restore_files "$work"
     _import_db_and_users "$work"
@@ -7703,12 +7721,9 @@ run_full_install() {
 
         info "等待服务启动..."
         sleep 5
-        
-        # 检查 PHP 容器是否运行
+
         if docker compose ps php | grep -q "Up"; then
             log "PHP 容器运行正常 (所有扩展已预装)"
-            
-            # 显示已安装的扩展
             info "已安装的 PHP 扩展:"
             docker compose exec -T php php -m | grep -E "^(mysqli|pdo|curl|zip|mbstring|xml|gd|intl|opcache|redis|bcmath|exif)$" | while read ext; do
                 echo -e "    ${GREEN}${ICON_OK}${NC} $ext"
@@ -7717,11 +7732,9 @@ run_full_install() {
             warn "PHP 容器可能未正常启动，请检查: docker compose logs php"
         fi
         
-        # 重新加载 Nginx 确保配置生效
         info "重新加载 Nginx 配置..."
         docker compose exec -T nginx nginx -s reload 2>/dev/null || docker compose restart nginx
-        
-        # 验证网站文件
+
         info "验证网站文件..."
         if [[ -f "$PROJECT_DIR/volumes/php/www/$DOMAIN/index.php" ]]; then
             log "网站文件已就绪: $PROJECT_DIR/volumes/php/www/$DOMAIN/index.php"
